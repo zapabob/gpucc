@@ -19,9 +19,9 @@
 
 ---
 
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
+**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` or AMD64 COFF `.obj` emission** all execute directly on the GPU.
 
-The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
+The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting objects to disk.
 
 ### What It Compiles
 
@@ -42,6 +42,26 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 ---
 
 ## Quickstart
+
+### Windows x64
+
+Use an x64 Visual Studio 2022 Developer PowerShell with CUDA 13.5, CMake 3.31 and Ninja on PATH. The preset builds the compiler for SM 86 and SM 120 with NVCC fast compilation. The generated C programs run on the CPU.
+
+```powershell
+cmake --preset win-cuda
+cmake --build build-win -j1
+ctest --test-dir build-win -V
+.\build-win\gpucc.exe --target=win64 -c tests\win64_min.c -o build-win\answer.obj
+.\build-win\gpucc.exe tests\win64_min.c -o build-win\answer.exe
+.\build-win\answer.exe
+$LASTEXITCODE  # 42
+```
+
+Windows defaults to direct Arch D compilation with LLP64, Microsoft x64 calling conventions and link.exe. Keep the bundled include directory alongside the build directory or set `GPUCC_INCLUDE_DIR` to its absolute path. The Windows headers cover a small C library subset. Daemon mode, GNU archives, GAS fallback, custom sections and SEH unwind metadata are unsupported.
+
+Optional CTest inputs are `-DGPUCC_ZSTD_DIR=<zstd-dec root>` and `-DGPUCC_SQLITE_DIR=<directory containing sqlite3.c and sqlite3.h>`. The zstd test compares error strings. The SQLite test uses a memory-only VFS and checks a recursive aggregate against a fixed expected result with both compilers. Neither benchmark covers filesystem I/O.
+
+### Linux x86-64
 
 **Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
 

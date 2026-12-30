@@ -1,3 +1,10 @@
+#ifdef _WIN32
+#include <stdio.h>
+int main(void) {
+    fputs("gpucc-client: Windows requires direct compilation with gpucc.exe\n", stderr);
+    return 1;
+}
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -266,3 +273,5 @@ int main(int argc, char **argv) {
     close(fd);
     _exit((int)(int32_t)rc_u);
 }
+
+#endif

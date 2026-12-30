@@ -1578,8 +1578,6 @@ __device__ __noinline__ void pp_follow_obj_alias(
     uint32_t epoch = ctx.epoch;
     PpDepLog* deps = ctx.deps;
     const uint32_t* gbloom = ctx.gbloom;
-    const uint32_t* mut_bloom = ctx.mut_bloom;
-    bool* hit_mut = ctx.hit_mut;
     int hop = 0;
     while (hop < 8 && sh.defs[st.macros[mid].def_id].num_params < 0) {
         const VfsMacroDef& om = sh.defs[st.macros[mid].def_id];
@@ -1593,8 +1591,8 @@ __device__ __noinline__ void pp_follow_obj_alias(
             if (q == ol) {
                 uint64_t nh = fnv1a_hash(ob, ol);
                 if constexpr (TRACK_MUT) {
-                    if (mut_bloom && bloom_test_ldg(mut_bloom, PP_GBLOOM_MASK, nh)) {
-                        if (hit_mut) *hit_mut = true;
+                    if (ctx.mut_bloom && bloom_test_ldg(ctx.mut_bloom, PP_GBLOOM_MASK, nh)) {
+                        if (ctx.hit_mut) *ctx.hit_mut = true;
                         return;
                     }
                 }

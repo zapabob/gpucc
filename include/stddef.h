@@ -1,11 +1,11 @@
 #ifndef _GPUCC_STDDEF_H
 #define _GPUCC_STDDEF_H
 
-typedef unsigned long size_t;
-typedef long ptrdiff_t;
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
 #ifndef __wchar_t_defined
 #define __wchar_t_defined 1
-typedef int wchar_t;
+typedef __WCHAR_TYPE__ wchar_t;
 #endif
 typedef struct {
     long long __ll;

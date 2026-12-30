@@ -127,7 +127,7 @@ __global__ void k_idx_fused_emit(
         typename BlockScanI::TempStorage si;
         typename BlockScanU::TempStorage su;
     } s_tmp;
-    __shared__ int32_t  s_depth[IDX_TILE];
+    __shared__ __align__(16) int32_t s_depth[IDX_TILE];
     __shared__ uint32_t s_tu0;
     __shared__ uint32_t s_has_eof;
     __shared__ int32_t  s_blk_d0;

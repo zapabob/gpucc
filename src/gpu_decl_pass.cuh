@@ -759,7 +759,7 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
         }
         if (tc.kind() == TK_INT) {
             uint16_t fl = tc.tok_flags();
-            res_tid = (fl & (TF_LONG | TF_LLONG)) ? ((fl & TF_UNSIGNED) ? TID_U64 : TID_I64)
+            res_tid = wide_integer_suffix(env, fl) ? ((fl & TF_UNSIGNED) ? TID_U64 : TID_I64)
                                                   : ((fl & TF_UNSIGNED) ? TID_U32 : TID_I32);
             tc.pos++;
             break;
@@ -843,9 +843,9 @@ struct ConstEval {
     bool       failed = false;
     uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64
 
-    __device__ static __forceinline__ uint8_t ce_int_lit_ct(uint64_t uv, uint16_t fl) {
+    __device__ static __forceinline__ uint8_t ce_int_lit_ct(const TuEnv& env, uint64_t uv, uint16_t fl) {
         bool is_u = (fl & TF_UNSIGNED) != 0;
-        bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
+        bool is_l = wide_integer_suffix(env, fl) != 0;
         if (is_l) return is_u ? 3 : 2;
         if (is_u) return (uv > 0xFFFFFFFFULL) ? 3 : 1;
         if (uv > 0x7FFFFFFFULL) {
@@ -1142,7 +1142,7 @@ struct ConstEval {
             uint64_t uv = cur.tok_val();
             uint16_t fl = cur.tok_flags();
             cur.pos++;
-            last_ct = ce_int_lit_ct(uv, fl);
+            last_ct = ce_int_lit_ct(env, uv, fl);
             return (int64_t)uv;
         }
         if (k == TK_CHAR) {
@@ -1470,7 +1470,7 @@ struct ConstEval {
             if (ak == TK_INT) {
                 uint64_t uv = __ldg(tvals + p);
                 v = (int64_t)uv;
-                ct = ce_int_lit_ct(uv, __ldg(cur.ts->d_flags + p));
+                ct = ce_int_lit_ct(env, uv, __ldg(cur.ts->d_flags + p));
                 return true;
             }
             if (ak == TK_CHAR) { v = (int64_t)__ldg(tvals + p); ct = 0; return true; }
@@ -1612,7 +1612,7 @@ struct ConstEval {
                     if (vsp >= 62) { cur.pos = save_pos; return false; }
                     uint64_t uv = __ldg(tvals + pos);
                     vals[vsp] = (int64_t)uv;
-                    vct[vsp]  = ce_int_lit_ct(uv, __ldg(cur.ts->d_flags + pos));
+                    vct[vsp]  = ce_int_lit_ct(env, uv, __ldg(cur.ts->d_flags + pos));
                     vsp++;
                     pos++;
                     expect_val = false;
@@ -1768,7 +1768,8 @@ struct ConstEval {
                     if (nk == TK_UNSIGNED || nk == TK_SIGNED || nk == TK_INT_KW || nk == TK_LONG ||
                         nk == TK_SHORT || nk == TK_CHAR_KW || nk == TK_BOOL || nk == TK_CONST || nk == TK_VOLATILE) {
                         uint32_t q = pos + 1;
-                        bool is_u = false, is_sig = false, is_b = false, is_c = false, is_s = false, is_l = false, ok_c = true;
+                        bool is_u = false, is_sig = false, is_b = false, is_c = false, is_s = false, ok_c = true;
+                        unsigned cast_longs = 0;
                         while (q < end) {
                             uint8_t ck = __ldg(kinds + q);
                             if (ck == TK_RPAREN) break;
@@ -1778,14 +1779,14 @@ struct ConstEval {
                             else if (ck == TK_BOOL) is_b = true;
                             else if (ck == TK_CHAR_KW) is_c = true;
                             else if (ck == TK_SHORT) is_s = true;
-                            else if (ck == TK_LONG) is_l = true;
+                            else if (ck == TK_LONG) ++cast_longs;
                             else { ok_c = false; break; }
                             q++;
                         }
                         if (!ok_c || q >= end || __ldg(kinds + q) != TK_RPAREN) {
                             cur.pos = save_pos; return false;
                         }
-                        uint8_t cop = is_b ? 34 : (is_c ? ((is_u || (!is_sig && (env.compile_flags & CF_UNSIGNED_CHAR))) ? 36 : 35) : (is_s ? (is_u ? 38 : 37) : (is_l ? (is_u ? 42 : 41) : (is_u ? 40 : 39))));
+                        uint8_t cop = is_b ? 34 : (is_c ? ((is_u || (!is_sig && (env.compile_flags & CF_UNSIGNED_CHAR))) ? 36 : 35) : (is_s ? (is_u ? 38 : 37) : (wide_long(env, cast_longs) ? (is_u ? 42 : 41) : (is_u ? 40 : 39))));
                         if (osp >= 62) { cur.pos = save_pos; return false; }
                         ops[osp++] = cop;
                         pos = q + 1;
@@ -2340,7 +2341,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
         if (k1 == TK_INT || k1 == TK_CHAR) {
             uint64_t uv = __ldg(tvals + s + 1u);
             int64_t v = (int64_t)uv;
-            uint8_t ct = (k1 == TK_INT) ? ConstEval::ce_int_lit_ct(uv, ts.d_flags ? __ldg(ts.d_flags + s + 1u) : 0u) : 0u;
+            uint8_t ct = (k1 == TK_INT) ? ConstEval::ce_int_lit_ct(env, uv, ts.d_flags ? __ldg(ts.d_flags + s + 1u) : 0u) : 0u;
             if (k0 == TK_MINUS) ConstEval::ce_apply_unary(31, v, ct);
             else if (k0 == TK_TILDE) ConstEval::ce_apply_unary(32, v, ct);
             out_val = v;
@@ -2404,7 +2405,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
                 if (vsp >= 16) return false;
                 uint64_t uv = __ldg(tvals + p);
                 vstk[vsp] = (int64_t)uv;
-                cstk[vsp] = (k == TK_INT) ? ConstEval::ce_int_lit_ct(uv, ts.d_flags ? __ldg(ts.d_flags + p) : 0u) : 0u;
+                cstk[vsp] = (k == TK_INT) ? ConstEval::ce_int_lit_ct(env, uv, ts.d_flags ? __ldg(ts.d_flags + p) : 0u) : 0u;
                 vsp++;
                 expect_val = false;
             } else if (k == TK_IDENT) {
@@ -2527,7 +2528,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                 if (pk == TK_DOUBLE || pk == TK_FLOAT64 || pk == TK_FLOAT32X) { hd = true; p++; continue; }
                 if (pk == TK_SIGNED) { hsg = true; p++; continue; }
                 if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
-                if (pk == TK_BUILTIN_VA_LIST) { ctid = TID_VA_LIST; p++; continue; }
+                if (pk == TK_BUILTIN_VA_LIST) { ctid = (env.compile_flags & CF_TARGET_WIN64) ? TID_CHARPTR : TID_VA_LIST; p++; continue; }
                 if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1u < end_p && __ldg(kinds + p + 1u) == TK_IDENT) {
                     uint8_t k2 = (p + 2u < end_p) ? __ldg(kinds + p + 2u) : TK_EOF;
                     if (k2 == TK_LBRACE || k2 == TK_ATTRIBUTE || ctid != UINT32_MAX) return false;
@@ -2571,10 +2572,10 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
             if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) return false;
             uint32_t ptid = (ctid != UINT32_MAX) ? ctid :
                             hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                            hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                            hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                             hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                             hs ? (hu ? TID_U16 : TID_I16) :
-                            (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                            (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                             hu ? TID_U32 : TID_I32;
             while (p < end_p && __ldg(kinds + p) == TK_STAR) {
                 ptid = tu_make_ptr(env, ptid);
@@ -2748,10 +2749,10 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
             if (ok && (ctid != UINT32_MAX || hv || hb || hc || hs || hi || hf || hd || hsg || hu || lc > 0)) {
                 uint32_t btid = (ctid != UINT32_MAX) ? ctid :
                                 hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                                hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                                hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                                 hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                                 hs ? (hu ? TID_U16 : TID_I16) :
-                                (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                                (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                                 hu ? TID_U32 : TID_I32;
                 uint32_t qtid = btid;
                 while (p < end_p && __ldg(kinds + p) == TK_STAR) {
@@ -3098,10 +3099,10 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
             if (ok && (ctid != UINT32_MAX || hv || hb || hc || hs || hi || hf || hd || hsg || hu || lc > 0)) {
                 uint32_t btid = (ctid != UINT32_MAX) ? ctid :
                                 hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                                hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                                hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                                 hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                                 hs ? (hu ? TID_U16 : TID_I16) :
-                                (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                                (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                                 hu ? TID_U32 : TID_I32;
                 uint32_t qtid = btid;
                 while (p < end_p && __ldg(kinds + p) == TK_STAR) {
@@ -3353,7 +3354,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_SIGNED:   has_signed = true; pos++; continue;
             case TK_UNSIGNED: has_unsigned = true; pos++; continue;
             case TK_INT128:   has_int128 = true; pos++; continue;
-            case TK_BUILTIN_VA_LIST: custom_tid = TID_VA_LIST; pos++; continue;
+            case TK_BUILTIN_VA_LIST: custom_tid = (env.compile_flags & CF_TARGET_WIN64) ? TID_CHARPTR : TID_VA_LIST; pos++; continue;
             case TK_STRUCT:
             case TK_UNION: {
                 // Inline 95% fast-path for forward `struct/union IDENT` (zero __noinline__ call, zero GDDR6 on SMEM hit!)
@@ -3470,11 +3471,11 @@ done_specs:
     } else if (has_void)   res_tid = TID_VOID;
     else if (has_bool)   res_tid = TID_BOOL;
     else if (has_float)  res_tid = TID_F32;
-    else if (has_double) res_tid = (long_cnt > 0) ? TID_F80 : TID_F64;
+    else if (has_double) res_tid = (long_cnt > 0 && !(env.compile_flags & CF_TARGET_WIN64)) ? TID_F80 : TID_F64;
     else if (has_char)   res_tid = (has_unsigned || (!has_signed && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8;
     else if (has_short)  res_tid = has_unsigned ? TID_U16 : TID_I16;
     else if (has_int128) res_tid = has_unsigned ? TID_U128 : TID_I128;
-    else if (long_cnt >= 1) res_tid = has_unsigned ? TID_U64 : TID_I64;
+    else if (wide_long(env, long_cnt)) res_tid = has_unsigned ? TID_U64 : TID_I64;
     else if (has_unsigned) res_tid = TID_U32;
     if (fl & (SF_SEG_GS | SF_SEG_FS)) {
         if (res_tid < env.max_types && !env.types[res_tid].is_complete &&
@@ -3673,10 +3674,10 @@ static __device__ __noinline__ uint32_t parse_declarator(
                         if (ok) {
                             uint32_t pbase = (ctid != UINT32_MAX) ? ctid :
                                              hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                                             hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                                             hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                                              hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                                              hs ? (hu ? TID_U16 : TID_I16) :
-                                             (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                                             (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                                              hu ? TID_U32 : TID_I32;
                             while (p < end_p && __ldg(kinds + p) == TK_STAR) {
                                 pbase = tu_make_ptr(env, pbase);
@@ -7426,7 +7427,7 @@ __device__ inline bool try_exec_fast_typedef_dev(
         if (pk == TK_FLOAT64X) { hd = true; lc = 1; p++; continue; }
         if (pk == TK_SIGNED) { hsg = true; p++; continue; }
         if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
-        if (pk == TK_BUILTIN_VA_LIST) { ctid = TID_VA_LIST; p++; continue; }
+        if (pk == TK_BUILTIN_VA_LIST) { ctid = (env.compile_flags & CF_TARGET_WIN64) ? TID_CHARPTR : TID_VA_LIST; p++; continue; }
         if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1u < semi_p && __ldg(kinds + p + 1u) == TK_IDENT) {
             uint8_t k2 = (p + 2u < semi_p) ? __ldg(kinds + p + 2u) : TK_EOF;
             if (k2 != TK_LBRACE && k2 != TK_ATTRIBUTE && ctid == UINT32_MAX) {
@@ -7471,11 +7472,11 @@ __device__ inline bool try_exec_fast_typedef_dev(
     if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && !h128 && lc == 0) return false;
     uint32_t btid = (ctid != UINT32_MAX) ? ctid :
                     hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                    hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                    hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                     h128 ? (hu ? TID_U128 : TID_I128) :
                     hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                     hs ? (hu ? TID_U16 : TID_I16) :
-                    (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                    (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                     hu ? TID_U32 : TID_I32;
     while (p < semi_p && __ldg(kinds + p) == TK_STAR) {
         btid = tu_make_ptr(env, btid);
@@ -7616,10 +7617,10 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) return false;
     uint32_t btid = (ctid != UINT32_MAX) ? ctid :
                     hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                    hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                    hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                     hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                     hs ? (hu ? TID_U16 : TID_I16) :
-                    (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                    (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                     hu ? TID_U32 : TID_I32;
     while (p < semi_p && __ldg(kinds + p) == TK_STAR) {
         btid = tu_make_ptr(env, btid);
@@ -8500,10 +8501,10 @@ __device__ inline bool run_deferred_struct_parse_fast_dev(
         if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) return false;
         uint32_t btid = (ctid != UINT32_MAX) ? ctid :
                         hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                        hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                        hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                         hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                         hs ? (hu ? TID_U16 : TID_I16) :
-                        (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                        (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                         hu ? TID_U32 : TID_I32;
 
         while (true) {
@@ -8787,7 +8788,7 @@ __device__ inline void run_deferred_func_decl_dev(
             if (pk == TK_FLOAT64X) { hd = true; lc = 1; pos++; continue; }
             if (pk == TK_SIGNED) { hsg = true; pos++; continue; }
             if (pk == TK_UNSIGNED) { hu = true; pos++; continue; }
-            if (pk == TK_BUILTIN_VA_LIST) { ctid = TID_VA_LIST; pos++; continue; }
+            if (pk == TK_BUILTIN_VA_LIST) { ctid = (env.compile_flags & CF_TARGET_WIN64) ? TID_CHARPTR : TID_VA_LIST; pos++; continue; }
             if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && pos + 1u < end && __ldg(kinds + pos + 1u) == TK_IDENT) {
                 uint8_t k2 = (pos + 2u < end) ? __ldg(kinds + pos + 2u) : TK_EOF;
                 if (k2 == TK_LBRACE || k2 == TK_ATTRIBUTE || ctid != UINT32_MAX) return false;
@@ -8830,10 +8831,10 @@ __device__ inline void run_deferred_func_decl_dev(
         if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) return false;
         out_tid = (ctid != UINT32_MAX) ? ctid :
                   hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
-                  hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                  hd ? (lc > 0 && !(env.compile_flags & CF_TARGET_WIN64) ? TID_F80 : TID_F64) :
                   hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
                   hs ? (hu ? TID_U16 : TID_I16) :
-                  (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                  (wide_long(env, lc)) ? (hu ? TID_U64 : TID_I64) :
                   hu ? TID_U32 : TID_I32;
         while (pos < end && __ldg(kinds + pos) == TK_STAR) {
             out_tid = tu_make_ptr(env, out_tid);

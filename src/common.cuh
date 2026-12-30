@@ -1,4 +1,13 @@
 #pragma once
+#ifdef _MSC_VER
+#define GPUCC_PACKED_BEGIN __pragma(pack(push, 1))
+#define GPUCC_PACKED_ATTR
+#define GPUCC_PACKED_END __pragma(pack(pop))
+#else
+#define GPUCC_PACKED_BEGIN
+#define GPUCC_PACKED_ATTR __attribute__((packed))
+#define GPUCC_PACKED_END
+#endif
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -61,6 +70,7 @@ enum CompileFlags : uint32_t {
     CF_NONE          = 0,
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
+    CF_TARGET_WIN64  = 1u << 16,
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
 };
 

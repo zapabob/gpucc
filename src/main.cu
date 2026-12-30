@@ -8,6 +8,10 @@
 #include <atomic>
 #include <mutex>
 #include <fcntl.h>
+
+#ifdef _WIN32
+
+#else
 #include <unistd.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -16,6 +20,8 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+
+#endif
 #include <errno.h>
 
 static std::string resolve_builtin_inc() {
@@ -23,7 +29,14 @@ static std::string resolve_builtin_inc() {
         if (env_inc[0] && std::filesystem::is_directory(env_inc)) return env_inc;
     }
     char exe[4096];
+
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(nullptr, exe, sizeof(exe));
+    if (n == sizeof(exe)) n = 0;
+#else
     ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+
+#endif
     if (n > 0) {
         exe[n] = '\0';
         std::filesystem::path dir = std::filesystem::path(exe).parent_path();
@@ -69,6 +82,12 @@ static inline std::string fast_stem(const std::string& p) {
     return p.substr(start);
 }
 
+#ifdef _WIN32
+static constexpr const char* object_suffix = ".obj";
+#else
+static constexpr const char* object_suffix = ".o";
+#endif
+
 static inline void make_obj_names(
     const std::string& src, const std::string& out_dir,
     uint32_t idx, bool has_dup_stem,
@@ -78,9 +97,9 @@ static inline void make_obj_names(
     if (has_dup_stem) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%04u_", idx);
-        out_rel = std::string(buf) + stem + ".o";
+        out_rel = std::string(buf) + stem + object_suffix;
     } else {
-        out_rel = stem + ".o";
+        out_rel = stem + object_suffix;
     }
     if (!out_dir.empty()) {
         out_full.reserve(out_dir.size() + 1 + out_rel.size());
@@ -91,9 +110,9 @@ static inline void make_obj_names(
         size_t slash = src.find_last_of('/');
         size_t dot = src.find_last_of('.');
         if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
-            out_full = src.substr(0, dot) + ".o";
+            out_full = src.substr(0, dot) + object_suffix;
         } else {
-            out_full = src + ".o";
+            out_full = src + object_suffix;
         }
     }
 }
@@ -104,16 +123,34 @@ static void print_usage(FILE* fp) {
         "\n"
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
+
+#ifdef _WIN32
+        "  --target=win64         Microsoft x64 ABI and AMD64 COFF (default)\n"
+        "  -c                     Compile to .obj without linking\n"
+        "  --outdir <dir>         Write object files into <dir>\n"
+#else
         "  -c                     Compile to .o object file(s) without linking\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
+
+#endif
         "  -I<dir>, -isystem <d>  Add header search path\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
         "  -include <header>      Force-include header before compilation\n"
+
+#ifdef _WIN32
+        "  --no-daemon            Compile directly (default)\n"
+#else
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
+
+#endif
         "  --profile              Print per-stage GPU pipeline timings\n"
         "  -h, --help             Show this help message\n"
         "\n"
+
+#ifdef _WIN32
+        "  --arch=D               Windows IR backend\n"
+#else
         "Advanced & daemon options:\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
         "  --batch-size <N>       Max translation units per GPU wave (default: 96)\n"
@@ -121,6 +158,8 @@ static void print_usage(FILE* fp) {
         "  --client               Compile via resident daemon (or set GPUCC_DAEMON=1)\n"
         "  --daemon-stop          Stop running daemon\n"
         "  --daemon-sock <path>   Custom Unix socket path for daemon\n"
+
+#endif
     );
 }
 
@@ -132,6 +171,11 @@ static bool has_suffix(const std::string& s, const char* suf) {
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+#ifdef _WIN32
+        if (a == "--target=win64" || a == "--no-daemon") continue;
+        if (a.rfind("--target=", 0) == 0) return false;
+        if (!a.empty() && a[0] != '-') std::replace(a.begin(), a.end(), '\\', '/');
+#endif
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
@@ -172,7 +216,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             }
         } else if (a[0] == '-') {
             // Accept standard GCC/Clang flags cleanly
-        } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
+        } else if (has_suffix(a, ".obj") || has_suffix(a, ".lib") || has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
             opt.link_inputs.push_back(a);
         } else {
             opt.inputs.push_back(a);
@@ -360,12 +404,20 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     int out_dir_fd = -1;
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
+
+#ifdef _WIN32
+        std::error_code ec;
+        std::filesystem::create_directories(opt.out_dir, ec);
+        if (ec) { fprintf(stderr, "gpucc: %s\n", ec.message().c_str()); return 1; }
+#else
         out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (out_dir_fd < 0) {
             std::error_code ec;
             std::filesystem::create_directories(opt.out_dir, ec);
             out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         }
+#endif
+
     }
 
     // Detect duplicate basenames across inputs (fast string scan — zero std::filesystem!)
@@ -544,7 +596,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
         if (total_tus == 1 && !opt.out_file.empty()) {
             all_out_paths[pos] = opt.out_file;
-            all_rel_names[pos] = fast_stem(opt.out_file) + ".o";
+            all_rel_names[pos] = fast_stem(opt.out_file) + object_suffix;
         } else {
             make_obj_names(opt.inputs[orig_idx], opt.out_dir, orig_idx, dup,
                            all_out_paths[pos], all_rel_names[pos]);
@@ -634,9 +686,16 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         int n_slots = (num_waves > 1) ? 2 : 1;
         bg_pin_thr = std::thread([&h_pinned, h_pinned_cap, n_slots]() {
             for (int s = 0; s < n_slots; s++) {
+
+#ifdef _WIN32
+                void* p = VirtualAlloc(nullptr, h_pinned_cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (p) {
+#else
                 void* p = ::mmap(nullptr, h_pinned_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 if (p != MAP_FAILED) {
                     ::madvise(p, h_pinned_cap, MADV_HUGEPAGE);
+
+#endif
                     // Pre-fault pages cleanly on background CPU threads (zero CUDA driver lock!)
                     uint8_t* bp = (uint8_t*)p;
                     size_t n_pages = (h_pinned_cap + 4095u) / 4096u;
@@ -786,9 +845,15 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         switch (opt.arch) {
+
+#ifdef _WIN32
+            default: fprintf(stderr, "gpucc: unsupported Windows backend\n"); exit(1);
+#else
             case ARCH_A_TU_THREAD:   gpu_run_backend_arch_a(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, d_tus, w_count, wp, obj_out); break;
+
+#endif
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                                             (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id); break;
         }
@@ -922,20 +987,20 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                daemon ? " [Daemon]" : "");
         if (opt.arch == ARCH_D_IR_PIPELINE) {
             if (npchs > 0) {
-                printf("  HostVFS+H2D=%.2fms | PCH(%u)=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
+                printf("  HostVFS+H2D=%.2fms | PCH(%u)=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | Object=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
                        tot.host_vfs_ms, npchs, pch_build_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
                        tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
                        tot.gpu_func_parse_ir_ms, tot.gpu_ir_opt_regalloc_ms, tot.gpu_x86_lower_ms,
                        tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
             } else {
-                printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
+                printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | Object=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
                        tot.host_vfs_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
                        tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
                        tot.gpu_func_parse_ir_ms, tot.gpu_ir_opt_regalloc_ms, tot.gpu_x86_lower_ms,
                        tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
             }
         } else {
-            printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | Codegen=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
+            printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | Codegen=%.2fms | Object=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
                    tot.host_vfs_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
                    tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
                    tot.gpu_func_parse_ir_ms, tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
@@ -978,6 +1043,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 // Resident GPU Compiler Daemon & Ultra-Fast Unix-Socket Client
 // Turns 400-570ms CUDA startup into <0.5ms IPC!
 // ============================================================
+
+#ifdef _WIN32
+
+#else
 static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
 static constexpr uint32_t DCMD_COMPILE = 1u;
 static constexpr uint32_t DCMD_STOP    = 2u;
@@ -1261,16 +1330,27 @@ static int run_daemon_server(const std::string& sock_path) {
     _exit(0);
 }
 
+
+#endif
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
-                     !has_suffix(opt.out_file, ".o");
+                     !has_suffix(opt.out_file, ".obj") && !has_suffix(opt.out_file, ".o");
     if (!auto_link) {
         return run_compile(opt, daemon);
     }
 
     static std::atomic<uint64_t> link_seq{0};
+
+#ifdef _WIN32
+    auto tmp = std::filesystem::temp_directory_path() /
+        ("gpucc_link_" + std::to_string(_getpid()) + "_" + std::to_string(link_seq++));
+    if (!std::filesystem::create_directory(tmp)) return 1;
+    std::string tmp_dir = tmp.generic_string();
+#else
     std::string tmp_dir = "/tmp/gpucc_link_" + std::to_string(::getpid()) + "_" +
                           std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
+
+#endif
     CliOpts comp_opt = opt;
     comp_opt.compile_only = true;
     comp_opt.out_file.clear();
@@ -1293,6 +1373,19 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             objs.push_back(std::move(full));
         }
 
+
+#ifdef _WIN32
+        std::vector<std::string> args = {"link.exe", "/nologo", "/subsystem:console",
+            "/defaultlib:libcmt", "/defaultlib:legacy_stdio_definitions",
+            "\"/out:" + (opt.out_file.empty() ? "a.exe" : opt.out_file) + "\""};
+        for (auto& o : objs) args.push_back("\"" + o + "\"");
+        for (auto& o : opt.link_inputs) args.push_back("\"" + o + "\"");
+        std::vector<const char*> av;
+        for (auto& a : args) av.push_back(a.c_str());
+        av.push_back(nullptr);
+        rc = (int)_spawnvp(_P_WAIT, "link.exe", av.data());
+        if (rc < 0) perror("gpucc: link.exe");
+#else
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
         std::vector<std::string> args = { "cc" };
         for (const auto& o : objs) args.push_back(o);
@@ -1319,6 +1412,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             perror("gpucc: fork failed");
             rc = 1;
         }
+#endif
+
     }
 
     std::error_code ec;
@@ -1328,6 +1423,15 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 }
 
 int main(int argc, char** argv) {
+
+#ifdef _WIN32
+    _set_fmode(_O_BINARY);
+    for (int i = 1; i < argc; ++i)
+        if (!strcmp(argv[i], "--daemon") || !strcmp(argv[i], "--daemon-stop") || !strcmp(argv[i], "--client")) {
+            fprintf(stderr, "gpucc: Windows supports direct compilation only\n");
+            return 1;
+        }
+#else
     // Check daemon / client / stop mode BEFORE any CUDA initialization (client takes <0.5ms!)
     bool is_daemon = false, is_client = false, is_stop = false;
     std::string sock_path = default_daemon_sock();
@@ -1347,14 +1451,25 @@ int main(int argc, char** argv) {
     if (is_client) return run_daemon_client(argc, argv, sock_path, false);
     if (is_daemon) return run_daemon_server(sock_path);
 
+
+#endif
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
 
     CliOpts opt;
+#ifdef _WIN32
+    opt.compile_flags |= CF_TARGET_WIN64;
+#endif
     if (!parse_cli_opts(argc, argv, opt)) {
         print_usage(opt.show_help ? stdout : stderr);
         return opt.show_help ? 0 : 1;
     }
 
+#ifdef _WIN32
+    if (opt.arch != ARCH_D_IR_PIPELINE || !opt.emit_archive.empty() || !opt.link_flags.empty()) {
+        fprintf(stderr, "gpucc: Windows requires arch D and direct .obj/.lib link inputs\n");
+        return 1;
+    }
+#endif
     return run_compile_and_link(opt, nullptr);
 }

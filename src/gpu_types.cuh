@@ -260,6 +260,14 @@ struct TuEnv {
 // ============================================================
 // Type Pool & C99 Type Rule Helpers (__device__)
 // ============================================================
+__device__ inline bool wide_long(const TuEnv& env, unsigned count) {
+    return count >= ((env.compile_flags & CF_TARGET_WIN64) ? 2u : 1u);
+}
+
+__device__ inline bool wide_integer_suffix(const TuEnv& env, uint16_t flags) {
+    return (flags & TF_LLONG) || ((flags & TF_LONG) && !(env.compile_flags & CF_TARGET_WIN64));
+}
+
 __device__ inline void tu_init_builtin_types(TuEnv& env) {
     auto set = [&](uint32_t id, uint8_t k, uint8_t u, uint32_t sz, uint16_t al, uint32_t base = 0) {
         TypeRec& t = env.types[id];
@@ -442,6 +450,11 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
 __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     const TypeRec& t = env.types[tid];
     if (t.size == 0) return {SYSV_NO_CLASS, SYSV_NO_CLASS, 0};
+    if (env.compile_flags & CF_TARGET_WIN64) {
+        if (t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)
+            return {SYSV_INT, SYSV_NO_CLASS, 1};
+        return {SYSV_MEM, SYSV_MEM, 0};
+    }
     if (t.size > 16) return {SYSV_MEM, SYSV_MEM, 0};
     uint8_t cls[2] = {SYSV_NO_CLASS, SYSV_NO_CLASS};
     sysv_merge_field(env, tid, 0, cls);

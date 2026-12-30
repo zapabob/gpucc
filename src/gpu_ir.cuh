@@ -970,6 +970,10 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
                 a.leave();
                 break;
             case IR_PROLOGUE_SUB_RSP:
+                if (o.aux && o.imm >= 4096) {
+                    a.mov_ri32(RAX, uint32_t(o.imm));
+                    a.call_sym(o.aux - 1);
+                }
                 if (o.imm != 0) {
                     a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); a.emit32((uint32_t)o.imm);
                 }

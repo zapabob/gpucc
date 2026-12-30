@@ -10,14 +10,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifndef _WIN32
 #include <unistd.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#endif
 #include <thread>
 #include <atomic>
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 // ============================================================
 // Hybrid Host GAS `.s` Serializer + Fast posix_spawn `/usr/bin/as` Driver
@@ -751,6 +755,10 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
 
 // Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
+#ifdef _WIN32
+    fprintf(stderr, "gpucc: GAS fallback unavailable on Windows\n");
+    return false;
+#else
     static std::atomic<uint32_t> seq_gen{0};
     uint32_t seq = seq_gen.fetch_add(1);
     pid_t pid = getpid();
@@ -820,6 +828,7 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     close(fd);
     unlink(opath);
     return true;
+#endif
 }
 
 // ============================================================

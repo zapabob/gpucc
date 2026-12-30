@@ -14,9 +14,23 @@
 #include <condition_variable>
 #include <functional>
 #include <fcntl.h>
+
+#ifdef _WIN32
+#include "platform_win32.hpp"
+#define __builtin_ctz(x) _tzcnt_u32(x)
+#define __builtin_ctzll(x) _tzcnt_u64(x)
+#define GPUCC_STAT _stat64
+#define GPUCC_FSTAT _fstat64
+#else
 #include <dirent.h>
 #include <sys/stat.h>
+
 #include <unistd.h>
+#define GPUCC_STAT stat
+#define GPUCC_FSTAT fstat
+inline auto gpucc_mtime_sec(const struct stat& s) { return s.st_mtim.tv_sec; }
+inline auto gpucc_mtime_nsec(const struct stat& s) { return s.st_mtim.tv_nsec; }
+#endif
 #include <algorithm>
 #include <thread>
 #include <atomic>
@@ -327,22 +341,22 @@ struct DaemonVfsSnapshot {
             if (!ok.load(std::memory_order_relaxed)) return;
             if (idx < nf) {
                 const auto& tf = tracked_files[idx];
-                struct stat st{};
-                if (::stat(tf.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+                struct GPUCC_STAT st{};
+                if (::GPUCC_STAT(tf.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
                     st.st_dev != tf.st_dev || st.st_ino != tf.st_ino ||
                     st.st_size != tf.st_size ||
-                    st.st_mtim.tv_sec != tf.mtime_sec || st.st_mtim.tv_nsec != tf.mtime_nsec) {
+                    gpucc_mtime_sec(st) != tf.mtime_sec || gpucc_mtime_nsec(st) != tf.mtime_nsec) {
                     ok.store(false, std::memory_order_relaxed);
                 }
             } else {
                 const auto& td = tracked_dirs[idx - nf];
-                struct stat st{};
-                bool ex = (::stat(td.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+                struct GPUCC_STAT st{};
+                bool ex = (::GPUCC_STAT(td.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
                 if (ex != td.exists) {
                     ok.store(false, std::memory_order_relaxed);
                     return;
                 }
-                if (ex && (st.st_mtim.tv_sec != td.mtime_sec || st.st_mtim.tv_nsec != td.mtime_nsec)) {
+                if (ex && (gpucc_mtime_sec(st) != td.mtime_sec || gpucc_mtime_nsec(st) != td.mtime_nsec)) {
                     ok.store(false, std::memory_order_relaxed);
                 }
             }
@@ -400,11 +414,11 @@ struct HostVfsBuilder {
             if (it != sh.map.end()) return it->second;
         }
         DirStatInfo info{};
-        struct stat st{};
-        if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        struct GPUCC_STAT st{};
+        if (::GPUCC_STAT(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
             info.exists = true;
-            info.mtime_sec = st.st_mtim.tv_sec;
-            info.mtime_nsec = st.st_mtim.tv_nsec;
+            info.mtime_sec = gpucc_mtime_sec(st);
+            info.mtime_nsec = gpucc_mtime_nsec(st);
         }
         {
             std::lock_guard<std::mutex> lk(sh.mtx);
@@ -441,6 +455,10 @@ struct HostVfsBuilder {
     }
 
     static std::string norm_path(const std::string& p) {
+#ifdef _WIN32
+        return fs::path(p).lexically_normal().generic_string();
+#else
+
         if (p.find("/.") == std::string::npos && p.find("//") == std::string::npos &&
             (p.size() < 2 || p[0] != '.' || p[1] != '/')) {
             return p;
@@ -474,6 +492,8 @@ struct HostVfsBuilder {
         }
         if (res.empty()) res = abs ? "/" : ".";
         return res;
+#endif
+
     }
 
     static std::string dirname_of(const std::string& p) {
@@ -484,6 +504,10 @@ struct HostVfsBuilder {
     }
 
     std::string make_abs(const std::string& p) const {
+#ifdef _WIN32
+        return fs::absolute(p).lexically_normal().generic_string();
+#else
+
         if (!p.empty() && p[0] == '/') return p;
         if (cached_cwd.empty()) return fs::absolute(p).string();
         std::string r;
@@ -492,6 +516,8 @@ struct HostVfsBuilder {
         if (r.back() != '/') r.push_back('/');
         r.append(p);
         return r;
+#endif
+
     }
 
     // ============================================================
@@ -780,12 +806,18 @@ struct HostVfsBuilder {
             // Fast 100%-sound positive cache check FIRST (avoids wasted negative-map lookup on cache hits!)
             auto cf = daemon_cache->find_file(np);
             if (cf) {
-                struct stat st{};
-                int sr = (dir_fd >= 0 && rel_name) ? ::fstatat(dir_fd, rel_name, &st, 0) : ::stat(np.c_str(), &st);
+                struct GPUCC_STAT st{};
+
+#ifdef _WIN32
+                int sr = ::_stat64(np.c_str(), &st);
+#else
+                int sr = (dir_fd >= 0 && rel_name) ? ::fstatat(dir_fd, rel_name, &st, 0) : ::GPUCC_STAT(np.c_str(), &st);
+#endif
+
                 if (sr == 0 && S_ISREG(st.st_mode) &&
                     st.st_dev == cf->st_dev && st.st_ino == cf->st_ino &&
                     st.st_size == cf->st_size &&
-                    st.st_mtim.tv_sec == cf->mtime_sec && st.st_mtim.tv_nsec == cf->mtime_nsec)
+                    gpucc_mtime_sec(st) == cf->mtime_sec && gpucc_mtime_nsec(st) == cf->mtime_nsec)
                 {
                     if (!detect_guard || cf->guard_checked) {
                         rf.cached = std::move(cf);
@@ -817,8 +849,8 @@ struct HostVfsBuilder {
             }
             return rf;
         }
-        struct stat st{};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return rf; }
+        struct GPUCC_STAT st{};
+        if (::GPUCC_FSTAT(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return rf; }
         size_t sz = (size_t)st.st_size;
 
         RawByteVec buf;
@@ -830,6 +862,19 @@ struct HostVfsBuilder {
             rd += (size_t)n;
         }
         ::close(fd);
+#ifdef _WIN32
+        if (rd != sz) {
+            fprintf(stderr, "gpucc: short read: %s\n", np.c_str());
+            return rf;
+        }
+        // Replacing CR with a space would break backslash-newline splicing.
+        size_t dst = 0;
+        for (size_t i = 0; i < rd; ++i) {
+            if (buf.data()[i] == '\r' && i + 1 < rd && buf.data()[i+1] == '\n') continue;
+            buf.data()[dst++] = buf.data()[i];
+        }
+        rd = dst;
+#endif
         buf.sz = rd + 2;
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
@@ -848,8 +893,8 @@ struct HostVfsBuilder {
             cf->st_dev = st.st_dev;
             cf->st_ino = st.st_ino;
             cf->st_size = st.st_size;
-            cf->mtime_sec = st.st_mtim.tv_sec;
-            cf->mtime_nsec = st.st_mtim.tv_nsec;
+            cf->mtime_sec = gpucc_mtime_sec(st);
+            cf->mtime_nsec = gpucc_mtime_nsec(st);
             cf->data = std::move(buf);
             cf->rd_len = (uint32_t)rd;
             cf->g_hash = g_hash;
@@ -1588,6 +1633,26 @@ struct HostVfsBuilder {
         while (!stack.empty()) {
             std::string cur = std::move(stack.back());
             stack.pop_back();
+
+#ifdef _WIN32
+            WIN32_FIND_DATAA entry{};
+            HANDLE h = FindFirstFileA((cur + "/*").c_str(), &entry);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+                std::string name(entry.cFileName);
+                if (name == "." || name == "..") continue;
+                if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    stack.push_back(cur + "/" + name);
+                else {
+                    auto ext = fs::path(name).extension();
+                    if (ext == ".h" || ext == ".def" || ext == ".inc")
+                        found.push_back(cur + "/" + name);
+                }
+            } while (found.size() <= limit && FindNextFileA(h, &entry));
+            FindClose(h);
+            if (found.size() > limit) return false;
+#else
             DIR* d = ::opendir(cur.c_str());
             if (!d) continue;
             struct dirent* de;
@@ -1605,8 +1670,8 @@ struct HostVfsBuilder {
                     if (match || dt == DT_UNKNOWN) {
                         std::string full = cur + "/" + nm;
                         if (dt == DT_UNKNOWN) {
-                            struct stat st{};
-                            if (::stat(full.c_str(), &st) != 0) continue;
+                            struct GPUCC_STAT st{};
+                            if (::GPUCC_STAT(full.c_str(), &st) != 0) continue;
                             if (S_ISDIR(st.st_mode)) { stack.push_back(std::move(full)); continue; }
                             if (!S_ISREG(st.st_mode) || !match) continue;
                         }
@@ -1615,7 +1680,9 @@ struct HostVfsBuilder {
                     }
                 }
             }
+
             ::closedir(d);
+#endif
         }
         return true;
     }
@@ -1629,14 +1696,14 @@ struct HostVfsBuilder {
         global_vfs_pool().parallel_for(nd, [&](size_t idx) {
             const std::string& d = dirs[idx];
             if (daemon_cache) {
-                struct stat st{};
-                if (::stat(d.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
+                struct GPUCC_STAT st{};
+                if (::GPUCC_STAT(d.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
                 {
                     std::lock_guard<std::mutex> lk(daemon_cache->dir_mtx);
                     auto it = daemon_cache->preload_dirs.find(d);
                     if (it != daemon_cache->preload_dirs.end() &&
-                        it->second.mtime_sec == st.st_mtim.tv_sec &&
-                        it->second.mtime_nsec == st.st_mtim.tv_nsec) {
+                        it->second.mtime_sec == gpucc_mtime_sec(st) &&
+                        it->second.mtime_nsec == gpucc_mtime_nsec(st)) {
                         ok_dir[idx] = !it->second.too_large;
                         if (ok_dir[idx]) per_dir[idx] = it->second.files;
                         return;
@@ -1649,8 +1716,8 @@ struct HostVfsBuilder {
                 {
                     std::lock_guard<std::mutex> lk(daemon_cache->dir_mtx);
                     DaemonDirPreload dp;
-                    dp.mtime_sec = st.st_mtim.tv_sec;
-                    dp.mtime_nsec = st.st_mtim.tv_nsec;
+                    dp.mtime_sec = gpucc_mtime_sec(st);
+                    dp.mtime_nsec = gpucc_mtime_nsec(st);
                     dp.too_large = !under;
                     if (under) dp.files = found;
                     daemon_cache->preload_dirs[d] = std::move(dp);
@@ -1704,14 +1771,22 @@ struct HostVfsBuilder {
 
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
+        if (compile_flags & CF_TARGET_WIN64)
+            inc_dirs.push_back(norm_path(builtin_inc_dir + "/win64"));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
-        if (!nostdinc) {
+        if (!nostdinc && !(compile_flags & CF_TARGET_WIN64)) {
             inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
             inc_dirs.push_back("/usr/include");
         }
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
+
+#ifdef _WIN32
+            inc_dir_fds[k] = -1;
+#else
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+
         }
 
         bool is_kernel = (compile_flags & CF_KERNEL_MODEL) != 0;
@@ -1729,7 +1804,48 @@ struct HostVfsBuilder {
             "#define __x86_64__ 1\n"
             "#define __x86_64 1\n"
             "#define __amd64__ 1\n"
-            "#define __amd64 1\n"
+            "#define __amd64 1\n";
+        if (compile_flags & CF_TARGET_WIN64) pd +=
+            "#define _WIN32 1\n#define _WIN64 1\n#define _M_X64 100\n"
+            "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
+            "#define __ORDER_BIG_ENDIAN__ 4321\n"
+            "#define __BYTE_ORDER__ 1234\n"
+            "#define __FLOAT_WORD_ORDER__ 1234\n"
+            "#define __SIZEOF_POINTER__ 8\n"
+            "#define __SIZEOF_LONG__ 4\n"
+            "#define __SIZEOF_LONG_LONG__ 8\n"
+            "#define __SIZEOF_INT__ 4\n"
+            "#define __SIZEOF_SHORT__ 2\n"
+            "#define __SIZEOF_FLOAT__ 4\n"
+            "#define __SIZEOF_DOUBLE__ 8\n"
+            "#define __SIZEOF_LONG_DOUBLE__ 8\n"
+            "#define __SIZEOF_INT128__ 16\n"
+            "#define __SIZEOF_SIZE_T__ 8\n"
+            "#define __SIZEOF_PTRDIFF_T__ 8\n"
+            "#define __SIZEOF_WCHAR_T__ 2\n"
+            "#define __CHAR_BIT__ 8\n"
+            "#define __SCHAR_MAX__ 127\n"
+            "#define __SHRT_MAX__ 32767\n"
+            "#define __INT_MAX__ 2147483647\n"
+            "#define __LONG_MAX__ 2147483647L\n"
+            "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
+            "#define __SIZE_TYPE__ unsigned long long\n"
+            "#define __PTRDIFF_TYPE__ long long\n"
+            "#define __WCHAR_TYPE__ unsigned short\n"
+            "#define __WINT_TYPE__ unsigned int\n"
+            "#define __INTMAX_TYPE__ long long\n"
+            "#define __UINTMAX_TYPE__ unsigned long long\n"
+            "#define __INTPTR_TYPE__ long long\n"
+            "#define __UINTPTR_TYPE__ unsigned long long\n"
+            "#define __INT8_TYPE__ signed char\n"
+            "#define __INT16_TYPE__ short\n"
+            "#define __INT32_TYPE__ int\n"
+            "#define __INT64_TYPE__ long long\n"
+            "#define __UINT8_TYPE__ unsigned char\n"
+            "#define __UINT16_TYPE__ unsigned short\n"
+            "#define __UINT32_TYPE__ unsigned int\n"
+            "#define __UINT64_TYPE__ unsigned long long\n";
+        else pd +=
             "#define __LP64__ 1\n"
             "#define _LP64 1\n"
             "#define __linux__ 1\n"
@@ -1776,7 +1892,8 @@ struct HostVfsBuilder {
             "#define __UINT8_TYPE__ unsigned char\n"
             "#define __UINT16_TYPE__ unsigned short\n"
             "#define __UINT32_TYPE__ unsigned int\n"
-            "#define __UINT64_TYPE__ unsigned long\n"
+            "#define __UINT64_TYPE__ unsigned long\n";
+        pd +=
             "#define __DATE__ \"Dec 26 2026\"\n"
             "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
@@ -1996,7 +2113,7 @@ struct HostVfsBuilder {
             uint64_t w = (uint64_t)len;
             if (ptr && len > 0) {
                 auto has = [&](const char* needle, size_t nlen) -> bool {
-                    return ::memmem(ptr, len, needle, nlen) != nullptr;
+                    return std::string_view(ptr, len).find(std::string_view(needle, nlen)) != std::string_view::npos;
                 };
                 if (has("STATIC_CALL", 11) || has("PCI_FIXUP", 9) || has("console_initcall", 16) ||
                     has("SYSCALL_DEFINE", 14) || has("asm(\"", 5) || has("asm (\"", 6) ||

@@ -4,8 +4,12 @@
 #include <string>
 #include <functional>
 #include <fcntl.h>
+#ifdef _WIN32
+#include "platform_win32.hpp"
+#else
 #include <unistd.h>
 #include <sys/uio.h>
+#endif
 
 // Modular compilation unit API so each GPU architecture builds independently in ~15s!
 

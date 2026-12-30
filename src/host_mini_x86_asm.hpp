@@ -563,10 +563,10 @@ static inline bool is_ident_char(char c) {
     return is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-enum RegClass : uint8_t { RC_NONE = 0, RC_GPR, RC_GPR_HI8, RC_SEG, RC_CR, RC_DR, RC_RIP, RC_ST };
+enum RegClass : uint8_t { RC_NO_REG = 0, RC_GPR, RC_GPR_HI8, RC_SEG, RC_CR, RC_DR, RC_RIP, RC_ST };
 
 struct RegInfo {
-    RegClass cls = RC_NONE;
+    RegClass cls = RC_NO_REG;
     uint8_t  num = 0;  // 0..15 for GPR/CR/DR, 0..5 for SEG (es,cs,ss,ds,fs,gs), 4..7 for HI8 (ah,ch,dh,bh), 0..7 for ST
     uint8_t  size = 0; // 1, 2, 4, 8
 };
@@ -1029,7 +1029,7 @@ static inline bool parse_operand(std::string_view sv, const ExprCtx& ctx, bool i
     // Register `%...` (including x87 `%st` / `%st(0..7)`, when no seg_override)
     if (out.seg_override == 0 && !sv.empty() && sv[0] == '%') {
         RegInfo ri = parse_reg(sv);
-        if (ri.cls != RC_NONE && ri.cls != RC_RIP) {
+        if (ri.cls != RC_NO_REG && ri.cls != RC_RIP) {
             out.kind = OP_REG;
             out.reg = ri;
             return true;

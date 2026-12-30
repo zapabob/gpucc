@@ -6,7 +6,7 @@
 #include "gpu_func_codegen.cuh"
 #include "gpu_ir.cuh"
 #include "gpu_parse_lean.cuh"
-#include "gpu_elf.cuh"
+#include "gpu_coff.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
@@ -5869,8 +5869,8 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemsetAsync(d_icf_stats,   0, sizeof(uint32_t) * 4u));
     }
 
-    const bool enable_dual_lean = (getenv("GPUCC_DUAL_LEAN") != nullptr) && (total_funcs >= 256u);
-    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (total_funcs >= 32u);
+    const bool enable_dual_lean = !(compile_flags & CF_TARGET_WIN64) && (getenv("GPUCC_DUAL_LEAN") != nullptr) && (total_funcs >= 256u);
+    const bool enable_lean = !(compile_flags & CF_TARGET_WIN64) && !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (total_funcs >= 32u);
     uint32_t lean_lpw = enable_dual_lean ? 4u : 1u;
     if (const char* llpw = getenv("GPUCC_LEAN_LPW")) {
         int v = atoi(llpw);
@@ -6419,7 +6419,11 @@ void gpu_run_backend_arch_d(
     }
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (tr) CUDA_CHECK(cudaEventRecord(ee_0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
+    if (compile_flags & CF_TARGET_WIN64)
+        k_coff_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs,
+            d_reloc_arena, d_sym_map, MAX_SYMS_TU);
+    else
+        k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
     if (tr) CUDA_CHECK(cudaEventRecord(ee_1));
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
@@ -6430,14 +6434,23 @@ void gpu_run_backend_arch_d(
     uint8_t* d_elf_buf = P.elf_buf.ensure<uint8_t>(total_elf_bytes + 64);
     if (total_elf_bytes > 0u) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     if (tr) CUDA_CHECK(cudaEventRecord(ee_2));
-    k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
-                                     ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, MAX_SYMS_TU, 0u);
-    if (tr) CUDA_CHECK(cudaEventRecord(ee_3));
-    if (total_funcs > 0u) {
-        uint32_t fg = (total_funcs + 3u) / 4u;
-        if (fg > 65535u) fg = 65535u;
-        k_elf_emit_funcs<<<fg, 128>>>(d_envs, d_jobs, total_funcs, d_code_arena, d_reloc_arena,
-                                      d_elf_out, d_elf_buf, d_sym_map, MAX_SYMS_TU);
+    if (compile_flags & CF_TARGET_WIN64) {
+        k_coff_emit_tus<<<num_tus,256>>>(d_envs, ts.d_src, d_elf_out, d_elf_offs,
+                                        d_elf_buf, d_sym_map, MAX_SYMS_TU);
+        if (tr) CUDA_CHECK(cudaEventRecord(ee_3));
+        if (total_funcs)
+            k_coff_emit_funcs<<<(total_funcs+3)/4,128>>>(d_envs, d_jobs, total_funcs, d_code_arena,
+                d_reloc_arena, d_elf_out, d_elf_buf, d_sym_map, MAX_SYMS_TU);
+    } else {
+        k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
+                                         ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, MAX_SYMS_TU, 0u);
+        if (tr) CUDA_CHECK(cudaEventRecord(ee_3));
+        if (total_funcs > 0u) {
+            uint32_t fg = (total_funcs + 3u) / 4u;
+            if (fg > 65535u) fg = 65535u;
+            k_elf_emit_funcs<<<fg, 128>>>(d_envs, d_jobs, total_funcs, d_code_arena, d_reloc_arena,
+                                          d_elf_out, d_elf_buf, d_sym_map, MAX_SYMS_TU);
+        }
     }
     if (tr) CUDA_CHECK(cudaEventRecord(ee_4));
     CUDA_CHECK(cudaEventRecord(P.ev1));
@@ -6466,6 +6479,17 @@ void gpu_run_backend_arch_d(
     out.tu_text_size.resize(num_tus);
     out.total_bytes = total_elf_bytes;
     CUDA_CHECK(cudaMemcpy(h_elf_out.data(), d_elf_out, sizeof(ElfOutputDesc) * num_tus, cudaMemcpyDeviceToHost));
+    if (compile_flags & CF_TARGET_WIN64) {
+        for (auto& desc : h_elf_out) if (desc.pad) {
+            fprintf(stderr, "gpucc: COFF emission failed:%s%s%s%s%s\n",
+                desc.pad & 1 ? " inline assembly" : "",
+                desc.pad & 2 ? " unsupported section" : "",
+                desc.pad & 4 ? " unknown relocation type" : "",
+                desc.pad & 8 ? " missing relocation symbol" : "",
+                desc.pad & 16 ? " relocation outside section" : "");
+            exit(1);
+        }
+    }
     bool used_pinned = (out.pinned_buf && total_elf_bytes > 0 && total_elf_bytes <= out.pinned_cap);
     if (total_elf_bytes > 0) {
         if (used_pinned) {

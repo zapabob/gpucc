@@ -1,0 +1,13 @@
+{
+  "version": 5,
+  "configurePresets": [{
+    "name": "win-cuda",
+    "generator": "Ninja",
+    "binaryDir": "${sourceDir}/build-win",
+    "cacheVariables": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_FLAGS": "-Ofc=max",
+      "CMAKE_CUDA_ARCHITECTURES": "86;120"
+    }
+  }]
+}

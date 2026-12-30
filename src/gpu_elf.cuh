@@ -21,7 +21,8 @@
 //   Stage 2B (k_elf_emit_funcs <<<(num_jobs+3)/4, 128>>>):
 //     Global 82-SM 1-warp-per-function coalesced machine code copy & .rela.text emission.
 
-struct __attribute__((packed)) Elf64_Ehdr_Dev {
+GPUCC_PACKED_BEGIN
+struct GPUCC_PACKED_ATTR Elf64_Ehdr_Dev {
     uint8_t  e_ident[16];
     uint16_t e_type;
     uint16_t e_machine;
@@ -37,8 +38,10 @@ struct __attribute__((packed)) Elf64_Ehdr_Dev {
     uint16_t e_shnum;
     uint16_t e_shstrndx;
 };
+GPUCC_PACKED_END
 
-struct __attribute__((packed)) Elf64_Shdr_Dev {
+GPUCC_PACKED_BEGIN
+struct GPUCC_PACKED_ATTR Elf64_Shdr_Dev {
     uint32_t sh_name;
     uint32_t sh_type;
     uint64_t sh_flags;
@@ -50,8 +53,10 @@ struct __attribute__((packed)) Elf64_Shdr_Dev {
     uint64_t sh_addralign;
     uint64_t sh_entsize;
 };
+GPUCC_PACKED_END
 
-struct __attribute__((packed)) Elf64_Sym_Dev {
+GPUCC_PACKED_BEGIN
+struct GPUCC_PACKED_ATTR Elf64_Sym_Dev {
     uint32_t st_name;
     uint8_t  st_info;
     uint8_t  st_other;
@@ -59,12 +64,15 @@ struct __attribute__((packed)) Elf64_Sym_Dev {
     uint64_t st_value;
     uint64_t st_size;
 };
+GPUCC_PACKED_END
 
-struct __attribute__((packed)) Elf64_Rela_Dev {
+GPUCC_PACKED_BEGIN
+struct GPUCC_PACKED_ATTR Elf64_Rela_Dev {
     uint64_t r_offset;
     uint64_t r_info;
     int64_t  r_addend;
 };
+GPUCC_PACKED_END
 
 // Base section indices (custom sections sit at 5 .. 5+nc-1)
 enum ElfSecIdx : uint16_t {
@@ -259,7 +267,7 @@ __device__ __forceinline__ void elf_copy_warp(
 // ============================================================
 // Stage 1: Block-Parallel Per-TU ELF64 Layout (<<<num_tus, 256>>>)
 // ============================================================
-static __global__ void k_elf_layout_tus(
+static __device__ inline void gpucc_layout_tus(
     const TuDesc* __restrict__ d_tus,
     uint32_t num_tus,
     TuEnv* __restrict__ d_envs,
@@ -620,6 +628,20 @@ static __global__ void k_elf_layout_tus(
         d_out[tu]             = desc;
         d_tu_elf_sizes[tu]    = sz;
     }
+}
+
+// ============================================================
+static __global__ void k_elf_layout_tus(
+    const TuDesc* __restrict__ d_tus,
+    uint32_t num_tus,
+    TuEnv* __restrict__ d_envs,
+    FuncJob* __restrict__ d_jobs,
+    uint32_t num_jobs,
+    const char* __restrict__ d_src,
+    ElfOutputDesc* __restrict__ d_out,
+    uint32_t* __restrict__ d_tu_elf_sizes)
+{
+    gpucc_layout_tus(d_tus, num_tus, d_envs, d_jobs, num_jobs, d_src, d_out, d_tu_elf_sizes);
 }
 
 // ============================================================
