@@ -11,12 +11,15 @@ enum Helper : unsigned {
     Make=1, Storage=2, Checked=4, Sort=8, Reverse=16, Fill=32, Iota=64,
     Find=128, Copy=256, Minimum=512, Maximum=1024, Swap=2048, Sum=4096, Transform=8192,
     Count=16384, Lower=32768, Upper=65536, Search=131072, MinIt=262144, MaxIt=524288,
+    AllOf=1u<<20, AnyOf=1u<<21, NoneOf=1u<<22, CountIf=1u<<23, FindIf=1u<<24,
+    RemoveIf=1u<<25, Unique=1u<<26, Remove=1u<<27, Edit=1u<<28,
     Allocate, Malloc, Calloc, Free, Realloc,
-    Size, Empty, Data, End, Front, Back, At, ArrayFill, Capacity, Push, Pop, Clear, Reserve, Resize, Append
+    Size, Empty, Data, End, Front, Back, At, ArrayFill, Capacity, Push, Pop, Clear, Reserve, Resize, Append, Insert, Erase, CheckedIndex
 };
 struct Signature { unsigned result, count, args[Args]; };
 struct Result { unsigned size, body, at; char error[112]; };
-struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; bool fixed=false; };
+enum Lifetime { Ordinary, Elements, HeapElements, PendingObject, CatchOwner, Message };
+struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; bool fixed=false; Lifetime lifetime=Ordinary; unsigned guard=0; };
 // Intern derived types. A nonzero width denotes a pointer to an array row.
 struct Pointer { unsigned base, width; bool readonly; };
 struct Aggregate { unsigned ns, name, count; Var fields[Fields]; bool constructed; unsigned destructor; };
@@ -26,7 +29,7 @@ struct Function {
     Var params[Args];
 };
 struct Constant { unsigned ns,name,type; uint64_t value; };
-enum Op { Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Binary, Conditional };
+enum Op { CurrentElement, Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Binary, Conditional };
 struct Node {
     Op op;
     unsigned type, left, right, args[Args];
@@ -48,7 +51,7 @@ struct Parser {
     Var aliases[32];
     unsigned ncb, nalias, helpers[Record], sums[Record];
     unsigned loopBase[MaxDepth+1], jumpBase[MaxDepth+1];
-    bool heap, pairs;
+    bool heap, pairs, objectHeap;
     Function funcs[Functions];
     Var locals[Locals], globals[Locals];
     unsigned nglobal, scopes[Locals];
@@ -57,6 +60,7 @@ struct Parser {
     Node nodes[Nodes];
     char out[262144];
 
+#include "gpu_cpp_objects.inl"
 #include "gpu_cpp_lifetime.inl"
 #include "gpu_cpp_library.inl"
 #include "gpu_cpp_runtime.inl"
@@ -449,6 +453,12 @@ struct Parser {
         if (!qualified) for (unsigned j=nlocal;j>0;--j) if (same(id,locals[j-1].name)) {
             unsigned i=j-1;
             Var v=locals[i];
+            if (v.lifetime==Message) {
+                need(TK_DOT,"expected exception member");
+                if (!match("what")) fail("expected what()");
+                need(TK_LPAREN,"expected what()"); need(TK_RPAREN,"expected what()");
+                return node(Local,v.type,i);
+            }
             if (v.fixed || vectorType(v.type)) return containerExpr(i,depth);
             unsigned x=node(Local,v.type,i);
             nodes[x].lvalue=!v.extent; nodes[x].readonly=v.readonly;
@@ -593,6 +603,7 @@ struct Parser {
         if (!ok() || depth>=MaxDepth) { fail("expression tree too deep"); return; }
         const Node& n=nodes[x];
         switch (n.op) {
+        case CurrentElement: tempName(n.value); ch('['); live(n.value); ch(']'); break;
         case Temporary: text("gcpp_ret"); num(n.value); break;
         case StringLiteral: name(unsigned(n.value)); break;
         case Library: emitLibrary(n,depth); break;
@@ -901,7 +912,13 @@ struct Parser {
             ch('v'); num(nlocal);
             if (take(TK_LBRACK)) {
                 if (ref) { fail("array of references"); return; }
-                if (managed(t)) { fail("nontrivial array elements unsupported"); return; }
+                if (managed(t)) {
+                    if (forInit) { fail("object array requires block scope"); return; }
+                    unsigned count=bound(false);
+                    if (kind()==TK_LBRACK) { fail("nontrivial multidimensional array"); return; }
+                    objectArray(t,id,ro,count,false);
+                    return;
+                }
                 array(t,id,ro);
                 need(TK_SEMI,"expected ';' after array"); text(";\n");
                 return;
@@ -943,6 +960,7 @@ struct Parser {
         if (op!=TK_ASSIGN && (callback(lhs.type) || lhs.type==Bool || (pointer(lhs.type) && !info(lhs.type).base))) {
             fail("invalid scalar update"); return;
         }
+        if (lhs.op==Library && lhs.value==At) prepare(a,startStatement);
         emit(a);
         if (op<TK_ASSIGN || op>TK_SUB_ASSIGN) { fail("expected assignment or update"); return; }
         name(++pos);
@@ -1305,6 +1323,7 @@ struct Parser {
         }
         if (ns) fail("unterminated namespace");
         if (!nfunc) fail("expected function definitions");
+        if (ok() && exceptions) exceptionCleanup();
         // Keep the TU separator at the end of the body after prefix rotation.
         ch('\0');
         result.body=result.size;

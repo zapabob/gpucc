@@ -13,7 +13,7 @@
             typeText(records[i].fields[0].type); text("f0; ");
             typeText(records[i].fields[1].type); text("f1; };\n");
         }
-        if (exceptions) text("struct gcpp_exception { int tag; double value; };\n");
+        if (exceptions) text("struct gcpp_exception { int tag; double value; void* object; };\nstatic void gcpp_drop(struct gcpp_exception* e);\n");
         for (unsigned i=0;i<ncb;++i) {
             const Signature& s=signatures[i];
             text("typedef "); typeText(s.result); text("(*gcpp_cb"); num(i); text(")(");
@@ -35,6 +35,26 @@ static void* gcpp_alloc(long long n, unsigned size, int zero, int optional) {
     }
     if (!p && !optional) abort();
     return p;
+}
+)c");
+        if (exceptions) text(R"c(
+static char* gcpp_message(const char* s) {
+    unsigned n=0;
+    while (s[n]) { if (n==2147483646) abort(); ++n; }
+    char* p=(char*)gcpp_alloc(n+1,1,0,0);
+    for (unsigned i=0;i<=n;++i) p[i]=s[i];
+    return p;
+}
+)c");
+        if (objectHeap) text(R"c(
+// The count prefix preserves 8-byte alignment for all supported records.
+static void* gcpp_objects(long long count,unsigned size,int optional) {
+    unsigned long long* p=0;
+    if (count>=0 && count<=2147483647)
+        p=(unsigned long long*)calloc(1,8+(unsigned long long)count*size);
+    if (!p) { if (!optional) abort(); return 0; }
+    *p=(unsigned long long)count;
+    return p+1;
 }
 )c");
         if (helpers[Char]&Storage) text(R"c(
@@ -128,6 +148,47 @@ static void gcpp_resize$(struct gcpp_vec$* v,long long n,@x) {
 static void gcpp_pop$(struct gcpp_vec$* v) {
     if (!v->n) abort();
     v->n--;
+}
+)c");
+            if (mask & Edit) instantiate(t,R"c(
+static @* gcpp_insert$(struct gcpp_vec$* v,@* at,@x) {
+    unsigned i=at==v->data?0:(unsigned)(at-v->data);
+    if (i>v->n) abort();
+    gcpp_push$(v,x);
+    for (unsigned j=v->n-1;j>i;--j) v->data[j]=v->data[j-1];
+    v->data[i]=x;
+    return v->data+i;
+}
+static @* gcpp_erase$(struct gcpp_vec$* v,@* first,@* last,int single) {
+    if (!single && first==last) return first;
+    unsigned i=(unsigned)(first-v->data);
+    unsigned j=single?i+1:(unsigned)(last-v->data);
+    if (i>j || j>v->n) abort();
+    unsigned n=v->n-j;
+    for (unsigned k=0;k<n;++k) v->data[i+k]=v->data[j+k];
+    v->n=i+n;
+    return first;
+}
+)c");
+            if (mask & (AllOf|AnyOf|NoneOf|CountIf|FindIf|RemoveIf))
+                instantiate(t,"typedef _Bool (*gcpp_pred$)(@);\n");
+            if (mask & AllOf) instantiate(t,"static int gcpp_all$(@* p,@* e,gcpp_pred$ f){while(p!=e){if(!f(*p))return 0;++p;}return 1;}\n");
+            if (mask & AnyOf) instantiate(t,"static int gcpp_any$(@* p,@* e,gcpp_pred$ f){while(p!=e){if(f(*p))return 1;++p;}return 0;}\n");
+            if (mask & NoneOf) instantiate(t,"static int gcpp_none$(@* p,@* e,gcpp_pred$ f){while(p!=e){if(f(*p))return 0;++p;}return 1;}\n");
+            if (mask & CountIf) instantiate(t,"static int gcpp_countif$(@* p,@* e,gcpp_pred$ f){int n=0;while(p!=e){if(f(*p))++n;++p;}return n;}\n");
+            if (mask & FindIf) instantiate(t,"static @* gcpp_findif$(@* p,@* e,gcpp_pred$ f){while(p!=e && !f(*p))++p;return p;}\n");
+            if (mask & RemoveIf) instantiate(t,"static @* gcpp_removeif$(@* p,@* e,gcpp_pred$ f){@* d=p;while(p!=e){if(!f(*p)){*d=*p;++d;}++p;}return d;}\n");
+            if (mask & Remove) instantiate(t,"static @* gcpp_remove$(@* p,@* e,@x){@* d=p;while(p!=e){if(*p!=x){*d=*p;++d;}++p;}return d;}\n");
+            if (mask & Unique) instantiate(t,R"c(
+static @* gcpp_unique$(@* p,@* e) {
+    if (p==e) return p;
+    @* d=p;
+    ++p;
+    while (p!=e) {
+        if (*p!=*d) { ++d; *d=*p; }
+        ++p;
+    }
+    return d+1;
 }
 )c");
             if (mask & Checked) instantiate(t,R"c(

@@ -164,7 +164,7 @@ Use `new T(value)`, `new T[n]()`, `delete` and `delete[]` for numeric types
 (`int`, `unsigned`, `float`, `double`). Plain aggregates support default or
 empty initialization. Pair each allocation with the matching delete.
 `new (std::nothrow)` returns null on allocation failure. Ordinary allocation
-failure and out-of-range `at()` abort the program. Counts are limited to
+failure aborts the program. See the exception rules for `at()` below. Counts are limited to
 2,147,483,647. `<cstdlib>` supports `std::malloc`, `calloc`, `realloc` and
 `free` with explicit `static_cast<T*>` from `void*`.
 
@@ -192,28 +192,58 @@ not parse a vendor STL or export its container ABI. See the
 - A local `std::pair<int, double> p{1, 2.5};` or
   `auto p = std::make_pair(1, 2.5);` exposes `first` and `second`.
   Both elements must be numeric.
+- Numeric vectors support single-element `insert` and single or range
+  `erase`. Save the returned iterator when a modification moves elements.
+  Use `std::unique`, `remove` and `remove_if` with range erase to shrink
+  a vector. Predicates for `all_of`, `any_of`, `none_of`, `find_if`,
+  `count_if` and `remove_if` are non-throwing functions of type `bool(T)`.
 
-#### Object lifetime and scalar exceptions
+#### Object lifetime and exceptions
 
 Define public inline constructors and a parameterless destructor after the
 fields. Constructors can be overloaded and use member initializer lists.
 The compiler initializes fields in declaration order and destroys completed
 local objects in reverse order on scope exit, loop jumps, return and exception
-propagation. A failed constructor leaves its object unconstructed. Use
-block-scope objects for these types. Arrays, heap allocation, copying and
-nested nontrivial members are unsupported for them.
+propagation. A failed constructor leaves its object unconstructed.
 
-Use `try`, `throw value;`, typed `catch`, `catch (...)` and `throw;` for
-numeric scalars. Handlers match the exact type by value or const reference.
+One-dimensional local arrays and `std::array<T, N>` can contain these
+objects. Supply a constant extent and either a default constructor or
+braced constructor arguments for each element. Use subscripts, references
+in range loops, or the fixed container's front/back and pointer iterators.
+Object arrays do not support `fill` or `at`. Use `new T(args)` or
+`new T[n]` with a default constructor for dynamic arrays. Keep the new
+expression as a complete initializer, assignment RHS or return expression.
+Use matching `delete` or `delete[]`. On construction failure the compiler
+destroys the completed prefix in reverse order and releases dynamic storage.
+Nested nontrivial members, object vectors, user-defined copy constructors
+and multidimensional nontrivial arrays remain outside the subset.
+
+Use `try`, `throw value;`, typed `catch`, `catch (...)` and `throw;`.
+Numeric exceptions match by value or const reference. Public records support
+exact-type handlers by value or reference, with memberwise copying for
+named objects. Prefer throwing a directly constructed exception and catching
+by reference. Rethrowing preserves the exception object and its mutations.
+
+The built-in `<exception>` and `<stdexcept>` subset accepts direct throws
+of `std::exception`, `runtime_error`, `logic_error`, `invalid_argument`,
+`out_of_range`, `domain_error`, `length_error`, `range_error`,
+`overflow_error` and `underflow_error`. Message constructors copy a
+narrow C string. Catch the matching type or its standard base by const
+reference and use `what()`. No general class inheritance is implemented.
+A direct `at()` used as a statement, initializer, assignment operand or
+return value raises `std::out_of_range` on a bad index. For nested expressions
+and loop headers, move the access into a local initializer first. The inline
+bounds check in those contexts still aborts on failure.
+
 A private function that propagates an exception receives an internal error
 parameter. Call it in a standalone statement or as a complete initializer,
 assignment RHS or return expression. Use a temporary before combining its
 result with another expression. Such functions cannot be callbacks.
 An exception leaving a destructor, `main` or an `extern "C"` entry point
-aborts the process. CRT allocation failures and container bounds failures
-retain the behavior described above. There is no native MSVC exception
-unwinding or support for exception classes. See the
-[lifetime and exception example](tests/cpp_lifetime.cpp).
+aborts the process. There is no native MSVC exception unwinding.
+See the [lifetime example](tests/cpp_lifetime.cpp) and
+[object array, exception and algorithm tests](tests/cpp_objects.cpp).
+
 - Per input limits include 128 function definitions after specialization,
   8 parameters per function, 64 local names, 32 aggregates of up to 16 fields,
   4095 expression nodes, 128 derived pointer types, 128 active case labels,

@@ -1,4 +1,4 @@
-// Inline public special members and scalar exceptions for the bounded C++ pass.
+// Inline public special members and exception handling for the bounded C++ pass.
     __device__ bool managed(unsigned t) {
         return record(t) && (records[t-Record].constructed || records[t-Record].destructor);
     }
@@ -51,39 +51,145 @@
             if (handler.id!=src) {
                 payload(handler.id); text(".tag="); payload(src); text(".tag;");
                 payload(handler.id); text(".value="); payload(src); text(".value;");
+                payload(handler.id); text(".object="); payload(src); text(".object;");
+                payload(src); text(".object=0;");
             }
             cleanup(handler.base);
             text("goto gcpp_catch"); num(handler.id); text(";\n");
         } else {
             Function& f=funcs[nfunc];
-            cleanup(0);
-            if (f.cLink || f.dtor) { heap=true; text("abort();\n"); }
-            else {
+            if (!f.cLink && !f.dtor) {
                 f.escaping=true;
                 text("gcpp_err->tag="); payload(src); text(".tag;");
                 text("gcpp_err->value="); payload(src); text(".value;");
+                text("gcpp_err->object="); payload(src); text(".object;");
+                payload(src); text(".object=0;");
             }
+            cleanup(0);
+            if (f.cLink || f.dtor) text("abort();\n");
             text(f.type?"return 0;\n":"return;\n");
         }
     }
     __device__ unsigned newPayload() {
-        exceptions=true;
+        exceptions=heap=true;
         unsigned id=++serial;
         text("struct gcpp_exception "); payload(id); text("={0};\n");
         return id;
+    }
+    enum { StdException=40, RuntimeError, LogicError, InvalidArgument, OutOfRange,
+           LengthError, DomainError, OverflowError, UnderflowError, RangeError };
+    __device__ unsigned exceptionType() {
+        unsigned saved=pos;
+        if (!stdPrefix()) return lookupRecord();
+        unsigned t=match("exception")?StdException:match("runtime_error")?RuntimeError:
+            match("logic_error")?LogicError:match("invalid_argument")?InvalidArgument:
+            match("out_of_range")?OutOfRange:match("length_error")?LengthError:
+            match("domain_error")?DomainError:match("overflow_error")?OverflowError:
+            match("underflow_error")?UnderflowError:match("range_error")?RangeError:0;
+        if (!t) pos=saved;
+        return t;
+    }
+    __device__ void exceptionCleanup() {
+        text("static void gcpp_drop(struct gcpp_exception* e){if(e->object){\n");
+        for (unsigned i=0;i<nrecord;++i) if (records[i].destructor) {
+            text("if(e->tag=="); num(Record+i); text(")");
+            symbol(funcs[records[i].destructor-1]); text("(("); typeText(Record+i); text("*)e->object);\n");
+        }
+        text("free(e->object);e->object=0;}}\n");
+    }
+    __device__ void throwRecord(unsigned t,unsigned id,unsigned source) {
+        if (nlocal==Locals) { fail("too many locals"); return; }
+        unsigned obj=++serial;
+        typeText(t); ch('*'); tempName(obj); text("=("); typeText(t);
+        text("*)gcpp_alloc(1,"); num(byteSize(t)); text(",1,0);\n");
+        if (source) {
+            if (!nodes[source].lvalue) { fail("expected named exception object"); return; }
+            // A subscript such as items[i++] must be evaluated just once.
+            typeText(t); text("*gcpp_source"); num(obj); text("=&("); emit(source); text(");\n");
+            for (unsigned j=0;j<records[t-Record].count;++j) {
+                tempName(obj); text("->f"); num(j); text("=gcpp_source"); num(obj);
+                text("->f"); num(j); text(";\n");
+            }
+        } else if (records[t-Record].constructed) {
+            unsigned close=ctorClose();
+            if (close==TK_SEMI) { fail("expected exception constructor"); return; }
+            unsigned x=elementCtor(t,obj,close);
+            text("unsigned "); live(obj); text("=0;\n");
+            locals[nlocal++]={0,Void,false,false,0,false,false,PendingObject,obj};
+            if (!prepare(x,result.size)) { emit(x); text(";\n"); }
+            --nlocal;
+        } else {
+            need(TK_LBRACE,"expected exception initializer");
+            unsigned i=0;
+            while (ok() && kind()!=TK_RBRACE) {
+                if (i>=records[t-Record].count) { fail("too many exception fields"); return; }
+                tempName(obj); text("->f"); num(i); ch('=');
+                initializer(records[t-Record].fields[i++].type,false); text(";\n");
+                if (!take(TK_COMMA)) break;
+            }
+            need(TK_RBRACE,"expected end of exception initializer");
+        }
+        payload(id); text(".object="); tempName(obj); text(";\n");
     }
     __device__ void raiseException() {
         if (take(TK_SEMI)) {
             if (!caught) { fail("rethrow outside catch"); return; }
             propagate(caught); return;
         }
-        unsigned x=expression(), t=nodes[x].type;
-        if (!numeric(t)) { fail("expected scalar exception"); return; }
-        need(TK_SEMI,"expected ';' after throw");
         unsigned id=handler.id?handler.id:newPayload();
-        payload(id); text(".value=(double)("); emit(x); text(");");
+        unsigned t=exceptionType();
+        if (t>=StdException) {
+            unsigned close=ctorClose();
+            if (close==TK_SEMI) { fail("expected exception constructor"); return; }
+            payload(id); text(".object=gcpp_message(");
+            if (t==StdException) text("\"std::exception\"");
+            else emit(convert(ptr(Char,true),expression()));
+            need(close,"expected end of exception message"); text(");\n");
+        } else if (record(t)) throwRecord(t,id,0);
+        else {
+            unsigned x=expression();
+            t=nodes[x].type;
+            if (record(t)) throwRecord(t,id,x);
+            else if (numeric(t)) {
+                payload(id); text(".value=(double)("); emit(x); text(");");
+            } else { fail("expected numeric or class exception"); return; }
+        }
+        need(TK_SEMI,"expected ';' after throw");
         payload(id); text(".tag="); num(t); text(";\n");
         propagate(id);
+    }
+    __device__ void matchException(unsigned id,unsigned t) {
+        text("if("); payload(id); text(".tag");
+        if (t==StdException) { text(">="); num(t); }
+        else {
+            text("=="); num(t);
+            if (t==LogicError || t==RuntimeError) {
+                text("||("); payload(id); text(".tag>="); num(t==LogicError?InvalidArgument:OverflowError);
+                text("&&"); payload(id); text(".tag<="); num(t==LogicError?DomainError:RangeError); ch(')');
+            }
+        }
+        text("){\n");
+    }
+    __device__ void catchParameter(unsigned id,unsigned t,bool ref,bool ro) {
+        unsigned nameId=ident();
+        if (t>=StdException) {
+            text("const char* "); localName(nlocal); text("=(const char*)"); payload(id); text(".object;\n");
+            bind({nameId,ptr(Char,true),false,true,0,false,false,Message});
+        } else if (record(t)) {
+            typeText(t); if (ref) ch('*'); localName(nlocal);
+            if (ref) { text("=("); typeText(t); text("*)"); payload(id); text(".object;\n"); }
+            else {
+                text(";\n");
+                for (unsigned j=0;j<records[t-Record].count;++j) {
+                    localName(nlocal); text(".f"); num(j); text("=(("); typeText(t); text("*)");
+                    payload(id); text(".object)->f"); num(j); text(";\n");
+                }
+            }
+            bind({nameId,t,ref,ro});
+        } else {
+            typeText(t); localName(nlocal); text("=("); typeText(t); ch(')');
+            payload(id); text(".value;\n"); bind({nameId,t,false,ro});
+        }
     }
     __device__ __noinline__ bool tryBlock(unsigned depth) {
         Handler outer=handler;
@@ -97,31 +203,31 @@
         text("goto gcpp_done"); num(id); text(";\ngcpp_catch"); num(id); text(":;\n");
         if (!word(pos+1,"catch")) { fail("expected catch"); return false; }
         bool all=false;
-        unsigned seen=0;
+        uint64_t seen=0;
         while (ok() && match("catch")) {
             if (all) { fail("catch-all must be last"); return false; }
             need(TK_LPAREN,"expected catch parameter");
             unsigned base=scopeBase, before=nlocal;
             scopeBase=nlocal;
             all=take(TK_ELLIPSIS);
+            bind({0,Void,false,false,0,false,false,CatchOwner,id});
             if (!all) {
                 bool ro=take(TK_CONST);
                 unsigned t=scalar();
-                if (!numeric(t) || (seen&(1u<<t))) { fail("invalid or duplicate catch type"); return false; }
-                seen|=1u<<t;
-                if (take(TK_AMP) && !ro) { fail("only const catch references supported"); return false; }
-                text("if("); payload(id); text(".tag=="); num(t); text("){\n");
-                if (kind()==TK_IDENT) {
-                    unsigned nameId=ident();
-                    typeText(t); localName(nlocal); text("=("); typeText(t); ch(')');
-                    payload(id); text(".value;\n"); bind({nameId,t,false,ro});
-                }
+                if (!t) t=exceptionType();
+                if (!t || t>RangeError || (seen&(1ull<<t))) { fail("invalid or duplicate catch type"); return false; }
+                seen|=1ull<<t;
+                bool ref=take(TK_AMP);
+                if (ref && !ro && !record(t)) { fail("only const catch references supported"); return false; }
+                matchException(id,t);
+                if (kind()==TK_IDENT) catchParameter(id,t,ref,ro);
             } else text("{\n");
             need(TK_RPAREN,"expected ')' after catch");
             if (kind()!=TK_LBRACE) { fail("expected catch block"); return false; }
             caught=id;
             returns=body(depth) && returns;
             caught=saved;
+            cleanup(before);
             nlocal=before; scopeBase=base;
             text("goto gcpp_done"); num(id); text(";}\n");
         }
@@ -147,11 +253,41 @@
             char c=out[a]; out[a++]=out[--b]; out[b]=c;
         }
     }
+    // Check a direct at() before committing a result. Save the index, not
+    // the element, so reference binding and assignments keep their lvalue.
+    __device__ void checkedIndex(Node& n,unsigned start) {
+        unsigned middle=result.size, ix=++serial;
+        text("long long "); tempName(ix); ch('='); emit(n.args[0]); text(";\nif(");
+        tempName(ix); text("<0 || "); tempName(ix); text(">="); sizeExpr(n.left); text("){\n");
+        unsigned id=newPayload();
+        payload(id); text(".tag="); num(OutOfRange); ch(';');
+        payload(id); text(".object=gcpp_message(\"at\");\n");
+        propagate(id);
+        text("}\n");
+        reverseOutput(start,middle);
+        reverseOutput(middle,result.size);
+        reverseOutput(start,result.size);
+        n.args[0]=node(Temporary,Int,ix);
+        n.value=CheckedIndex;
+    }
     // Evaluate a throwing call before committing the initializer, assignment
     // or return. Restrict this to whole expressions to preserve short circuits.
     __device__ bool prepare(unsigned x,unsigned start) {
         while (nodes[x].op==Convert) x=nodes[x].left;
         Node& n=nodes[x];
+        if (ok() && start!=~0u && n.op==Library && n.value==At) {
+            checkedIndex(n,start);
+            return false;
+        }
+        if (ok() && n.op==Library && n.value==Allocate && managed(n.right)) {
+            if (start==~0u) { fail("object new in loop header"); return false; }
+            unsigned middle=result.size;
+            heapObjects(n);
+            reverseOutput(start,middle);
+            reverseOutput(middle,result.size);
+            reverseOutput(start,result.size);
+            return true;
+        }
         if (!ok() || n.op!=Call || !funcs[n.value].escaping) return false;
         if (start==~0u) { fail("throwing call in loop header"); return false; }
         unsigned middle=result.size, id=newPayload();

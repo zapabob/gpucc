@@ -96,7 +96,6 @@
         unsigned t=scalar();
         if (!t) t=lookupRecord();
         if (!elementType(t) && !record(t)) { fail("expected scalar or aggregate after new"); return 0; }
-        if (managed(t)) { fail("nontrivial new unsupported"); return 0; }
         bool array=take(TK_LBRACK);
         unsigned count=array?expression(0,depth+1):node(Literal,Int,1);
         if (array) need(TK_RBRACK,"expected ']' after allocation count");
@@ -104,6 +103,16 @@
         unsigned x=libraryNode(Allocate,ptr(t,false),t);
         Node& n=nodes[x];
         n.args[0]=count; n.args[1]=optional;
+        if (managed(t)) {
+            n.args[3]=++serial;
+            n.args[4]=array;
+            if (array) {
+                if (take(TK_LPAREN)) need(TK_RPAREN,"expected empty array initializer");
+                else if (take(TK_LBRACE)) need(TK_RBRACE,"expected empty array initializer");
+            }
+            n.args[5]=elementCtor(t,n.args[3],array?TK_SEMI:ctorClose());
+            return x;
+        }
         if (kind()==TK_LPAREN || kind()==TK_LBRACE) {
             unsigned end=take(TK_LPAREN)?TK_RPAREN:TK_RBRACE;
             if (end==TK_RBRACE) ++pos;
@@ -118,14 +127,16 @@
         return x;
     }
     __device__ void release() {
-        if (take(TK_LBRACK)) need(TK_RBRACK,"expected delete[]");
+        bool array=take(TK_LBRACK);
+        if (array) need(TK_RBRACK,"expected delete[]");
         unsigned x=expression(6,0);
         unsigned t=nodes[x].type;
-        if (pointer(t) && managed(info(t).base)) fail("nontrivial delete unsupported");
+
         if (t!=Null && (!pointer(t) || !info(t).base || nodes[x].extent))
             fail("delete requires an object pointer");
         heap=true;
-        text("free("); emit(x); text(");\n");
+        if (pointer(t) && managed(info(t).base)) deleteObjects(x,info(t).base,array);
+        else { text("free("); emit(x); text(");\n"); }
         need(TK_SEMI,"expected ';' after delete");
     }
     __device__ unsigned arguments(unsigned* args,unsigned depth) {
@@ -139,7 +150,9 @@
         return count;
     }
     __device__ unsigned builtin(unsigned id,unsigned depth) {
-        unsigned op=word(id,"count")?Count:word(id,"lower_bound")?Lower:word(id,"upper_bound")?Upper:
+        unsigned op=word(id,"all_of")?AllOf:word(id,"any_of")?AnyOf:word(id,"none_of")?NoneOf:
+            word(id,"count_if")?CountIf:word(id,"find_if")?FindIf:word(id,"remove_if")?RemoveIf:
+            word(id,"unique")?Unique:word(id,"remove")?Remove:word(id,"count")?Count:word(id,"lower_bound")?Lower:word(id,"upper_bound")?Upper:
             word(id,"binary_search")?Search:word(id,"min_element")?MinIt:word(id,"max_element")?MaxIt:
             word(id,"transform")?Transform:word(id,"sort")?Sort:word(id,"reverse")?Reverse:word(id,"fill")?Fill:
             word(id,"find")?Find:word(id,"copy")?Copy:word(id,"iota")?Iota:
@@ -153,6 +166,8 @@
         unsigned expected=op==Malloc || op==Free?1:op==Fill || op==Copy || op==Find ||
                           op==Iota || op==Sum?3:2;
         if (op==Count || op==Lower || op==Upper || op==Search) expected=3;
+        bool predicate=op>=AllOf && op<=RemoveIf;
+        if (predicate || op==Remove) expected=3;
         if (op==Transform) expected=4;
         if (op==Sort && count==3) expected=3;
         if (!ok() || count!=expected) { fail("wrong library argument count"); return 0; }
@@ -177,17 +192,19 @@
             if (!pointer(t) || t!=b.type || !elementType(info(t).base) || info(t).width) {
                 fail("expected matching scalar iterators"); return 0;
             }
-            if (info(t).readonly && op<Count && op!=Sum && op!=Find && op!=Copy && op!=Transform) fail("algorithm requires mutable range");
+            if (info(t).readonly && (op==Remove || op==RemoveIf || op==Unique || op==Sort || op==Fill || op==Reverse || op==Iota)) fail("algorithm requires mutable range");
             t=info(t).base;
-            if (op==Transform || (op==Sort && count==3)) {
+            if (predicate || op==Transform || (op==Sort && count==3)) {
                 Signature sig{};
                 sig.count=op==Sort?2:1;
-                sig.result=op==Sort?Bool:t;
+                sig.result=op==Transform?t:Bool;
                 sig.args[0]=sig.args[1]=t;
                 unsigned slot=count-1;
                 n.args[slot]=convert(intern(sig),n.args[slot]);
             }
-            if (op==MinIt || op==MaxIt) n.type=a.type;
+            if (predicate) n.type=op==CountIf?Int:op==FindIf || op==RemoveIf?a.type:Bool;
+            else if (op==Remove) { n.type=a.type; n.args[2]=convert(t,n.args[2]); }
+            else if (op==MinIt || op==MaxIt || op==Unique) n.type=a.type;
             else if (op==Count || op==Lower || op==Upper || op==Search) {
                 n.type=op==Count?Int:op==Search?Bool:a.type;
                 n.args[2]=convert(t,n.args[2]);
@@ -234,7 +251,8 @@
     __device__ void container(bool fixed,bool ro) {
         need(TK_LT,"expected '<' for container");
         unsigned t=scalar();
-        if (!elementType(t)) { fail("expected numeric container element"); return; }
+        if (!t && fixed) t=lookupRecord();
+        if (!elementType(t) && !managed(t)) { fail("expected numeric container element"); return; }
         unsigned count=0;
         if (fixed) {
             need(TK_COMMA,"expected std::array extent");
@@ -247,6 +265,9 @@
         need(TK_GT,"expected '>' for container");
         unsigned id=ident(), i=nlocal;
         if (!ok() || i==Locals) { fail("too many locals"); return; }
+        if (managed(t)) {
+            typeText(t); localName(i); objectArray(t,id,ro,count,true); return;
+        }
         bool init=take(TK_ASSIGN);
         if (fixed) {
             typeText(t); localName(i); ch('['); num(count); ch(']');
@@ -293,9 +314,12 @@
             word(id,"push_back")?Push:word(id,"pop_back")?Pop:word(id,"clear")?Clear:
             word(id,"reserve")?Reserve:word(id,"resize")?Resize:word(id,"capacity")?Capacity:0;
         if (word(id,"cbegin") || word(id,"cend")) p=ptr(t,true);
+        if (elementType(t) && word(id,"insert")) op=Insert;
+        if (elementType(t) && word(id,"erase")) op=Erase;
         if (t==Char && word(id,"length")) op=Size;
         if (t==Char && word(id,"c_str")) { op=Data; p=ptr(Char,true); }
         if (t==Char && word(id,"append")) op=Append;
+        if (record(t) && (op==ArrayFill || op==At)) { fail("unsupported object array member"); return 0; }
         if (!op || (v.fixed && op>=Capacity)) { fail("unsupported container member"); return 0; }
         if (v.readonly && (op>Capacity || op==ArrayFill)) fail("cannot mutate const container");
         unsigned x=libraryNode(op,Void,t,i);
@@ -303,7 +327,16 @@
         if (op==Data || op==End) n.type=p;
         if (op==Size || op==Capacity || op==Empty) n.type=op==Empty?Bool:UInt;
         if (op==Front || op==Back || op==At) {
-            n.type=t; n.lvalue=true; n.readonly=v.readonly; heap=true; helpers[t]|=Checked;
+            n.type=t; n.lvalue=true; n.readonly=v.readonly; heap=true; if (!record(t)) helpers[t]|=Checked;
+        }
+        if (op==Insert || op==Erase) {
+            helpers[t]|=Edit; n.type=p;
+            unsigned it=ptr(t,true);
+            n.args[0]=convert(it,expression(0,depth+1));
+            if (op==Insert) {
+                need(TK_COMMA,"expected insertion value");
+                n.args[1]=convert(t,expression(0,depth+1));
+            } else if (take(TK_COMMA)) n.args[1]=convert(it,expression(0,depth+1));
         }
         if (op==Append) n.args[0]=convert(ptr(Char,true),expression(0,depth+1));
         if (op==ArrayFill) {
@@ -329,18 +362,23 @@
     }
     __device__ void emitLibrary(const Node& n,unsigned depth) {
         unsigned op=unsigned(n.value), t=n.right, i=n.left;
+        if (op==Allocate && managed(t)) { fail("object new requires a whole expression"); return; }
         if (op==Allocate) {
             text("(("); typeText(n.type); text(")gcpp_alloc("); emit(n.args[0],depth+1);
             ch(','); num(byteSize(t)); ch(','); num(n.args[2]); ch(','); num(n.args[1]); text("))");
         } else if (op==Make) {
             helper("new",t); ch('('); emit(n.args[0],depth+1); ch(','); num(n.args[1]); ch(')');
+        } else if (op==CheckedIndex) {
+            data(i); ch('['); emit(n.args[0],depth+1); ch(']');
         } else if (op==Data) data(i);
         else if (op==Size) sizeExpr(i);
         else if (op==End) {
             ch('('); data(i); ch('+'); sizeExpr(i); ch(')');
         } else if (op==Capacity) { localName(i); text(".capacity"); }
         else if (op==Empty) { text("(!"); sizeExpr(i); ch(')'); }
-        else if (op==At || op==Front || op==Back) {
+        else if (record(t) && (op==Front || op==Back)) {
+            data(i); ch('['); num(op==Front?0:locals[i].extent-1); ch(']');
+        } else if (op==At || op==Front || op==Back) {
             text("(*"); helper("at",t); ch('('); data(i); ch(','); sizeExpr(i); ch(',');
             if (op==At) emit(n.args[0],depth+1);
             else if (op==Front) ch('0');
@@ -349,6 +387,12 @@
         } else if (op==ArrayFill) {
             helper("fill",t); ch('('); data(i); ch(','); data(i); ch('+'); sizeExpr(i);
             ch(','); emit(n.args[0],depth+1); ch(')');
+        } else if (op==Insert || op==Erase) {
+            helper(op==Insert?"insert":"erase",t); text("(&"); localName(i);
+            ch(','); emit(n.args[0],depth+1); ch(',');
+            if (n.args[1]) emit(n.args[1],depth+1); else ch('0');
+            if (op==Erase) text(n.args[1]?",0":",1");
+            ch(')');
         } else if (op==Append) {
             text("gcpp_appendc(&"); localName(i); ch(','); emit(n.args[0],depth+1); ch(')');
         } else if (op==Clear && t==Char) {
@@ -364,7 +408,9 @@
             if (op>=Malloc && op<=Realloc)
                 text(op==Malloc?"malloc":op==Calloc?"calloc":op==Free?"free":"realloc");
             else {
-                helper(op==Count?"count":op==Lower?"lower":op==Upper?"upper":op==Search?"search":
+                helper(op==AllOf?"all":op==AnyOf?"any":op==NoneOf?"none":op==CountIf?"countif":
+                       op==FindIf?"findif":op==RemoveIf?"removeif":op==Remove?"remove":op==Unique?"unique":
+                       op==Count?"count":op==Lower?"lower":op==Upper?"upper":op==Search?"search":
                        op==MinIt?"minit":op==MaxIt?"maxit":op==Transform?"transform":op==Sort?"sort":op==Reverse?"reverse":op==Find?"find":op==Copy?"copy":
                        op==Fill?"fill":op==Iota?"iota":op==Minimum?"min":op==Maximum?"max":
                        op==Swap?"swap":"sum",t);
@@ -381,13 +427,21 @@
         }
     }
     __device__ bool ownsStorage() {
-        for (unsigned i=0;i<nlocal;++i) if (vectorType(locals[i].type) || managed(locals[i].type)) return true;
+        for (unsigned i=0;i<nlocal;++i) if (locals[i].lifetime!=Ordinary || vectorType(locals[i].type) || managed(locals[i].type)) return true;
         return false;
     }
     __device__ void cleanup(unsigned base) {
         for (unsigned i=nlocal;i>base;--i) {
-            unsigned t=locals[i-1].type;
-            if (vectorType(t)) {
+            Var v=locals[i-1];
+            unsigned t=v.type;
+            if (v.lifetime==CatchOwner) {
+                text("gcpp_drop(&"); payload(v.guard); text(");\n");
+            } else if (v.lifetime==PendingObject) {
+                text("free("); tempName(v.guard); text(");\n");
+            } else if (v.lifetime==Elements || v.lifetime==HeapElements) {
+                destroyElements(info(t).base,v.guard,v.lifetime==HeapElements);
+            } else if (v.ref) continue;
+            else if (vectorType(t)) {
                 text("free("); data(i-1); text(");\n");
             } else if (record(t) && records[t-Record].destructor) {
                 symbol(funcs[records[t-Record].destructor-1]);
@@ -484,6 +538,7 @@
         unsigned saved=pos;
         bool ro=take(TK_CONST), deduce=take(TK_AUTO);
         unsigned t=deduce?Void:scalar();
+        if (!deduce && !t) t=lookupRecord();
         if (!deduce && !t) { pos=saved; return false; }
         bool ref=take(TK_AMP);
         if (kind()!=TK_IDENT || pos+1>=ts.total_tokens || ts.d_kind[pos+1]!=TK_COLON) {
@@ -503,7 +558,7 @@
         unsigned element=vec?v.type-Vector:info(v.type).base;
         bool immutable=vec?v.readonly:info(v.type).readonly;
         if (deduce) { t=element; if (ref) ro|=immutable; }
-        if ((!elementType(element) && element!=Char) || (ref && (t!=element || (immutable && !ro)))) {
+        if ((!elementType(element) && element!=Char && !(record(element) && ref)) || (ref && (t!=element || (immutable && !ro)))) {
             fail("invalid range reference"); return true;
         }
         text("for(unsigned gcpp_i"); num(depth); text("=0;gcpp_i"); num(depth); ch('<');
