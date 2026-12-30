@@ -89,6 +89,69 @@
         }
         ch(')');
     }
+    // Each cast evaluates its operand once. A cross-cast can reach a
+    // sibling declared after the caller, so emit bodies after all layouts.
+    __device__ unsigned dynamicCast(unsigned depth) {
+        need(TK_LT,"expected '<' after dynamic_cast");
+        bool ro=take(TK_CONST);
+        bool isVoid=take(TK_VOID);
+        unsigned target=isVoid?Void:lookupRecord();
+        if (!target && !isVoid) { fail("expected class or void cast target"); return 0; }
+        ro|=take(TK_CONST);
+        need(TK_STAR,"dynamic_cast requires a pointer target");
+        need(TK_GT,"expected '>' after dynamic_cast target");
+        need(TK_LPAREN,"expected dynamic_cast operand");
+        unsigned x=expression(0,depth+1);
+        need(TK_RPAREN,"expected end of dynamic_cast");
+        if (!ok() || !pointer(nodes[x].type)) { fail("expected class pointer operand"); return 0; }
+        Pointer from=info(nodes[x].type);
+        if (!record(from.base) || from.width) { fail("expected class pointer operand"); return 0; }
+        if (from.readonly && !ro) { fail("dynamic_cast removes const"); return 0; }
+        unsigned dst=ptr(target,ro);
+        if (from.base==target || derives(from.base,target)) return convert(dst,x);
+        Aggregate& r=records[from.base-Record];
+        if (target && r.route[target-Record]>Bases) { fail("ambiguous dynamic_cast base"); return 0; }
+        if (!r.poly) { fail("dynamic_cast requires polymorphic source"); return 0; }
+        r.castUsed=true;
+        if (target) r.castTargets|=1u<<(target-Record);
+        return node(DynamicCast,dst,target,x);
+    }
+    __device__ unsigned typeIdentity(unsigned depth) {
+        need(TK_LPAREN,"expected typeid operand");
+        unsigned saved=pos;
+        take(TK_CONST);
+        unsigned t=lookupRecord();
+        if (t && take(TK_RPAREN)) return node(Identity,TypeIdentity,t);
+        pos=saved;
+        unsigned x=expression(0,depth+1);
+        need(TK_RPAREN,"expected end of typeid");
+        t=nodes[x].type;
+        if (!record(t)) { fail("expected class type or object in typeid"); return 0; }
+        return node(Identity,TypeIdentity,t,records[t-Record].poly?x:0);
+    }
+    __device__ void castSignature(unsigned p) {
+        text("static void* gcpp_cast"); num(p); ch('('); typeText(p); text("*p,unsigned target)");
+    }
+    __device__ void emitCasts() {
+        for (unsigned p=Record;p<Record+nrecord && ok();++p) {
+            const Aggregate& r=records[p-Record];
+            if (!r.castUsed) continue;
+            castSignature(p);
+            text("{if(!p)return 0;if(!target)return p->gcpp_top;\n");
+            for (unsigned t=p;t<Record+nrecord;++t) if (p==t || derives(t,p)) {
+                text("if(p->gcpp_tag=="); num(t); text("){\n");
+                for (unsigned b=Record;b<Record+nrecord;++b) {
+                    if (!(r.castTargets&(1u<<(b-Record))) || (t!=b && !derives(t,b))) continue;
+                    text("if(target=="); num(b); text(")return ");
+                    if (t!=b) { upName(t,b); text("(("); typeText(t); text("*)p->gcpp_top)"); }
+                    else text("p->gcpp_top");
+                    text(";\n");
+                }
+                text("}\n");
+            }
+            text("return 0;}\n");
+        }
+    }
     __device__ void emitDispatch() {
         for (unsigned i=0;i<nfunc && ok();++i) if (funcs[i].dynamic) {
             const Function& f=funcs[i];

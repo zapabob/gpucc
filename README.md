@@ -3,7 +3,7 @@
 Compile C and a subset of C++ to x86-64 objects on an NVIDIA GPU, or compile
 a CUDA kernel to PTX. This fork targets Windows x64 and Linux x86-64.
 
-**v0.1.0-alpha.1** is an experimental release. Use it to run the examples,
+The **v0.1.0-alpha.1** binaries predate the Strata integration and RTTI changes on master. Use it to run the examples,
 compare output with another compiler, and explore the GPU pipeline.
 Language coverage, diagnostics and ABI support are incomplete.
 
@@ -39,18 +39,28 @@ Use `-arch=sm_120` for the 5060 Ti. The archive includes the compiler,
 bundled headers, example sources and documentation. Building from source
 also provides the test drivers.
 
+## Strata on Windows
+
+Build gpucc from this checkout. The opt-in [Strata integration](docs/strata.md)
+uses GPU-generated Win64 objects for the ten bundled Zstd decoder sources.
+The original engine builds its C++ and CUDA code with MSVC and NVCC. A
+separate test links the real Strata reader and checks a synthetic manifest.
+Use a fresh Ninja build directory to try it without changing another build.
+
 ## What the GPU C++ path accepts
 
 - Public multiple and virtual inheritance, pure virtual methods, overrides,
-  virtual destruction and calls through adjusted base pointers.
+  virtual destruction, pointer `dynamic_cast` and class `typeid` comparisons.
 - Function templates with one or two numeric type parameters. Class templates
-  support concrete type arguments, constructors and `operator()`.
+  support concrete type arguments, constructors and `operator()`. Free functions
+  also accept a single explicit integer or boolean template value.
 - Selected library operations, including `vector`, `array`, `string`,
   `optional`, `functional`, `algorithm`, `numeric`, `iterator` and `bit`.
 
 The default GPU backend never switches to a host compiler on failure.
-Arbitrary vendor STL headers, RTTI, advanced templates and native C++ ABI
-interoperability are open work. Use `extern "C"` with scalar or pointer
+Arbitrary vendor STL headers, full RTTI, advanced templates and general C++ ABI
+interoperability are open work. Win64 supports explicit `extern "C++"` free
+functions with selected primitive signatures. Use `extern "C"` with scalar or pointer
 arguments for interop. The explicit `--cxx-backend=host` option delegates
 the entire C++ translation unit to the installed compiler and library.
 
@@ -111,5 +121,5 @@ measure GPU support for vendor headers.
 - [Compiler architecture](docs/architecture.md)
 - [Linux kernel workflow](docs/linux-workflow.md) and [boot details](docs/linux-kernel.md)
 - [Linux daemon](docs/daemon.md) and [historical benchmarks](docs/benchmarks.md)
-- [Release verification](_docs/2026-12-30_GPU_Templates_Dispatch_Alpha_Codex.md)
+- [Alpha release verification](_docs/2026-12-30_GPU_Templates_Dispatch_Alpha_Codex.md)
 - [MIT license](LICENSE)

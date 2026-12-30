@@ -1,5 +1,7 @@
 #include <optional>
 #include <functional>
+#include <memory>
+#include <utility>
 
 template<class T, typename U>
 U combine(T a,U b) { return static_cast<U>(a)+b; }
@@ -19,7 +21,22 @@ struct Reader {
     U read() const { return static_cast<U>(obj->x); }
 };
 
+template<int Width>
+int block(int x) { return x / Width; }
+template<bool Shift>
+int adjust(int x) { return Shift ? x+1 : x; }
+
 extern "C" int templates(int n) {
+    std::unique_ptr<int> p(new int(n));
+    std::unique_ptr<int> q(std::move(p));
+    if (p.get()!=nullptr || *q.get()!=n) return -10;
+    q.reset(new int(4));
+    int* owned=q.release();
+    if (*owned!=4 || q.get()!=nullptr) return -11;
+    delete owned;
+    q.reset();
+    if (block<32>(n)!=n/32 || block<8>(n)!=n/8 || block<32>(n)!=n/32) return -12;
+    if (adjust<true>(n)!=n+1 || adjust<false>(n)!=n) return -13;
     Number num{n};
     Reader<Number,double> reader(&num);
     if (reader.read()!=n) return -3;

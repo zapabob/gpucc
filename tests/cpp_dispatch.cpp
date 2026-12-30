@@ -1,3 +1,4 @@
+#include <typeinfo>
 static int logbook[1]={0};
 struct Face {
     virtual int eval(int x) const = 0;
@@ -37,6 +38,15 @@ extern "C" int dispatch(int n) {
     B* side=&d;
     Root* root=side;
     if (root->read()!=2*n+1) return -1;
+    A* left=dynamic_cast<A*>(side);
+    if (left==nullptr || left->a!=n) return -2;
+    const Root* cr=root;
+    const Diamond* down=dynamic_cast<const Diamond*>(cr);
+    if (down!=&d || dynamic_cast<void*>(side)!=&d) return -3;
+    if (typeid(*root)!=typeid(Diamond) || typeid(*left)!=typeid(*side)) return -4;
+    Root* empty=nullptr;
+    if (dynamic_cast<Diamond*>(empty)!=nullptr) return -5;
+    if (dynamic_cast<Face*>(root)!=nullptr) return -6;
     logbook[0]=0;
     Leaf* obj=new Leaf(n);
     Face* f=obj;

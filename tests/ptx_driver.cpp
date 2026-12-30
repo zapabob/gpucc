@@ -91,6 +91,14 @@ int main(int argc, char** argv) {
     run(module,"stride",2,1,32,1,stride);
     verify(out,expected,"grid-stride loop");
 
+    for (int i=0;i<size;++i) {
+        float v=a[i^1]*2.0f+1.0f;
+        expected[i]=(v<-12.0f?-12.0f:v>37.0f?37.0f:v)+a[i^16];
+    }
+    void* pairs[]={&x,&out};
+    run(module,"warp_pairs",4,1,64,1,pairs);
+    verify(out,expected,"warp shuffle and fused clamp");
+
     std::vector<int> input(size), reversed(size);
     for (int i=0; i<size; ++i) input[i]=i*7-150;
     for (int i=0; i<size; ++i) reversed[i]=input[(i/64)*64+63-i%64];

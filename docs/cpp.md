@@ -60,7 +60,7 @@ int main() {
 }
 ```
 
-- Define names before use. One namespace level, `bool`, `int`, `unsigned`,
+- Define names before use. Named nested namespaces, `bool`, `int`, `unsigned`,
   `float`, `double`, `void` results, initialized locals and overloads are
   supported. Numeric conversions apply to initialization, assignments, calls,
   arithmetic, conditional expressions and returns. Overload selection compares
@@ -101,9 +101,28 @@ int main() {
   that need integer remainder are omitted. Calls can specify a type explicitly.
 - `main` and `extern "C"` keep their link names. Other functions use private
   `gcpp_` spelling for namespace, owner, name, specialization and parameter
-  types. Use C linkage for MSVC interop. Native C++ ABI compatibility,
-  RTTI, native exception interoperability,
+  types. Use C linkage for portable interop. Vendor class layouts,
+  native exception interoperability,
   `long double` and general C++ syntax are outside this subset.
+
+### Windows C++ linkage and RTTI
+
+The explicit `extern "C++"` spelling on Windows selects the MSVC x64
+symbol spelling for free functions with primitive return values and
+primitive, single-level pointer or lvalue reference parameters. This path
+uses the existing Win64 calling convention and COFF emitter. Overloads,
+repeated pointer types and named nested namespaces are exercised by the
+[export test](../tests/cpp_msvc.cpp) and its [MSVC caller](../tests/cpp_msvc_host.cpp).
+Keep exceptions inside the translation unit. No C++ class values, member
+exports, callbacks or template exports are supported at this boundary.
+
+Use `dynamic_cast<T*>(p)` for a public base conversion, a checked downcast
+or a cross-cast. Polymorphic sources also support `dynamic_cast<void*>(p)`.
+Null pointers and failed runtime checks return null. Const cannot be removed.
+Compare `typeid(object)` with `typeid(Class)` or another object using `==`
+or `!=`. Use valid live objects. The underlying tags are private to one
+translation unit. Reference casts, `std::type_info` objects, `bad_typeid`
+and `bad_cast` are unsupported.
 
 ### Templates and virtual calls
 
@@ -116,12 +135,21 @@ and a callable `Scale`. Class template argument deduction, partial
 specializations, parameter packs, dependent lookup and general nested
 template-ids are unsupported. Unused class bodies receive only a structural
 scan. Function templates specialize over the four numeric types above.
+Alternatively use one `int` or `bool` non-type parameter, for example
+`template<int N> int tile(int x) { return x/N; }` called as `tile<32>(x)`.
+Use a nonnegative integer literal below 2^29 or a boolean literal.
+Expressions, defaults and mixed type/value lists are unsupported.
 
 The bundled `<functional>` defines `plus`, `minus`, `multiplies`, `less`,
 `greater` and `equal_to` for named scalar functors. `<optional>` supports
 default and scalar construction, `has_value`, `value_or`, `reset` and
 standalone `emplace`. It stores a scalar and an engagement flag. Its private
 layout and emplace return type differ from vendor implementations.
+
+The `<memory>` subset provides single-object `std::unique_ptr<T>` for
+scalar allocations. Use default or pointer construction, move construction,
+`get`, `release` and `reset`. Copying is rejected. Array specializations,
+custom deleters, `make_unique` and overloaded dereference are unsupported.
 
 For virtual calls, declare a public method before use. The GPU generates
 a dispatcher per method in the translation unit and records the active

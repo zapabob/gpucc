@@ -1,0 +1,31 @@
+#ifndef GPUCC_CPP_MEMORY
+#define GPUCC_CPP_MEMORY
+namespace std {
+template<class T> class unique_ptr {
+public:
+    T* stored;
+    unique_ptr() noexcept : stored(nullptr) {}
+    unique_ptr(T* p) noexcept : stored(p) {}
+    unique_ptr(unique_ptr&& other) noexcept : stored(other.stored) {
+        other.stored=nullptr;
+    }
+    ~unique_ptr() { delete stored; }
+    T* get() const noexcept { return stored; }
+    T* release() noexcept {
+        T* p=stored;
+        stored=nullptr;
+        return p;
+    }
+    void reset(T* p) noexcept {
+        T* prior=stored;
+        stored=p;
+        delete prior;
+    }
+    void reset() noexcept {
+        T* prior=stored;
+        stored=nullptr;
+        delete prior;
+    }
+};
+}
+#endif

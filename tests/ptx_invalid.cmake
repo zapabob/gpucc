@@ -62,3 +62,6 @@ file(WRITE "${invalid}" "__global__ void bad() { __shared__ int fixed[12289]; }"
 reject("${invalid}" "invalid static shared" --ptx)
 file(WRITE "${invalid}" "${kernel} void run(dim3 g) { dyn<<<g.w,1,4>>>(); }")
 reject("${invalid}" "expected dim3 component" --emit-host)
+
+file(WRITE "${input}" "__global__ void bad(int* p){p[0]=__shfl_xor_sync(1u,1,1,3);}")
+reject("${input}" "invalid shuffle width")

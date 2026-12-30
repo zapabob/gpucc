@@ -14,6 +14,10 @@ The test driver loads the sample PTX through the CUDA Driver API. It checks all 
 The GPU indexes definitions and emits PTX 8.7 for each function in parallel. `ptxas` is used for validation. See [the CUDA examples](../tests/ptx_kernels.cu) for the supported syntax.
 
 - Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar `__device__` helpers before their callers. Overloads and recursion are unsupported.
+- Device helpers accept `__forceinline__` as a hint. PTX calls can remain.
+  The GPU path emits `fmaf`, `fminf`, `fmaxf` and `__shfl_xor_sync` for
+  32-bit values. Use integral masks and an optional literal shuffle width
+  of 1, 2, 4, 8, 16 or 32. All lanes named by the mask must participate.
 - Values use 32-bit `int`, `unsigned` or `float`. Use an `f` suffix on floating literals. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
 - Expressions support arithmetic and comparisons. Statements include initialized locals, assignment, `if/else`, return and integer `for` loops with `++` or `+=` updates. Built-ins expose all three axes of threadIdx, blockIdx, blockDim and gridDim.
 - Use `extern __shared__ int tile[];` for per-block dynamic storage. Unsized `int`, `unsigned` and `float` arrays share one 4-byte-aligned base. The caller must allocate enough bytes for **all** accessed indices.

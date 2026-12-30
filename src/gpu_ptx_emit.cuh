@@ -101,7 +101,7 @@ struct Cursor {
         if (match("__global__")) f.role = Kernel;
         else if (match("__device__")) f.role = Helper;
         else f.role = Launcher;
-        take(TK_INLINE);
+        if (!take(TK_INLINE)) match("__forceinline__");
         f.result = type();
         if ((f.role == Helper) == (f.result == Void))
             fail("kernels and host wrappers return void, device helpers return a scalar");
@@ -260,6 +260,42 @@ struct Emitter : Cursor {
         return r;
     }
     __device__ Value call(unsigned id, unsigned depth) {
+        if (word(id,"fmaxf") || word(id,"fminf") || word(id,"fmaf")) {
+            Value a=convert(expression(0,depth+1),Float);
+            require(TK_COMMA,"expected second math argument");
+            Value b=convert(expression(0,depth+1),Float);
+            bool fused=word(id,"fmaf");
+            Value c{};
+            if (fused) {
+                require(TK_COMMA,"expected third fmaf argument");
+                c=convert(expression(0,depth+1),Float);
+            }
+            require(TK_RPAREN,"expected end of math intrinsic");
+            unsigned r=fresh();
+            write(fused?"fma.rn.f32 ":word(id,"fmaxf")?"max.f32 ":"min.f32 ");
+            reg(r); comma(a.reg); comma(b.reg); if (fused) comma(c.reg); finish();
+            return {Float,r};
+        }
+        if (word(id,"__shfl_xor_sync")) {
+            Value mask=expression(0,depth+1);
+            require(TK_COMMA,"expected shuffle value");
+            Value value=expression(0,depth+1);
+            require(TK_COMMA,"expected shuffle lane mask");
+            Value lane=expression(0,depth+1);
+            if (mask.type==Float || lane.type==Float) fail("shuffle masks must be integral");
+            unsigned width=32;
+            if (take(TK_COMMA)) {
+                if (kind()!=TK_INT || ts.d_val[pos]>32) { fail("invalid shuffle width"); return {}; }
+                width=unsigned(ts.d_val[pos++]);
+                if (!width || (width&(width-1))) { fail("invalid shuffle width"); return {}; }
+            }
+            require(TK_RPAREN,"expected end of shuffle");
+            // PTX encodes the segment mask in bits 12:8 and the clamp in 4:0.
+            unsigned r=fresh();
+            write("shfl.sync.bfly.b32 "); reg(r); comma(value.reg); comma(lane.reg);
+            write(", "); number(((32-width)<<8)|31); comma(mask.reg); finish();
+            return {value.type,r};
+        }
         const Function* f=find(id,Helper);
         if (!f) return {};
         unsigned args[MaxArgs];

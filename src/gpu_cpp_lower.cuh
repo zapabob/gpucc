@@ -6,7 +6,7 @@
 namespace gpucc_cpp {
 constexpr unsigned Args=8, Functions=256, Locals=64, Records=32, Fields=16, Bases=8;
 constexpr unsigned Nodes=4096, MaxDepth=16;
-enum : unsigned { Void, Bool, Char, Int, UInt, Float, Double, Record, Designator=62, Null=63, Ptr=64, Callback=256, Vector=320 };
+enum : unsigned { Void, Bool, Char, Int, UInt, Float, Double, Record, TypeIdentity=61, Designator=62, Null=63, Ptr=64, Callback=256, Vector=320 };
 enum Helper : unsigned {
     Make=1, Storage=2, Checked=4, Sort=8, Reverse=16, Fill=32, Iota=64,
     Find=128, Copy=256, Minimum=512, Maximum=1024, Swap=2048, Sum=4096, Transform=8192,
@@ -24,7 +24,8 @@ struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool de
 struct Pointer { unsigned base, width; bool readonly; };
 struct Aggregate { unsigned ns, name, count; Var fields[Fields]; bool constructed; unsigned destructor, copyCtor, moveCtor;
     unsigned bases, virtuals, parent[Bases], bytes, alignment, arguments, callOperator;
-    bool poly, abstractType, virtualDelete, deleteUsed, sealed;
+    unsigned castTargets;
+    bool castUsed, poly, abstractType, virtualDelete, deleteUsed, sealed;
     unsigned char route[Records], embedded[Records];
 };
 struct Function {
@@ -33,7 +34,7 @@ struct Function {
     Var params[Args];
 };
 struct Constant { unsigned ns,name,type; uint64_t value; };
-enum Op { Self, ImplicitCopy, LiveIndex, BaseObject, CurrentElement, Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Complement, Binary, Conditional };
+enum Op { DynamicCast, Identity, Self, ImplicitCopy, LiveIndex, BaseObject, CurrentElement, Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Complement, Binary, Conditional };
 struct Node {
     Op op;
     unsigned type, left, right, args[Args];
@@ -45,10 +46,15 @@ struct Node {
 struct Parser {
     Result result;
     TokenStreamSoA ts;
+    // Single-component scopes retain their token ID. Nested scopes intern
+    // the pair (parent, identifier) so reopening a namespace preserves identity.
+    enum : unsigned { Nested=0x80000000u, ScopeLimit=64 };
+    unsigned scopeParent[ScopeLimit], scopePart[ScopeLimit], scopeStack[MaxDepth];
+    unsigned scopeCount, namespaceDepth;
     unsigned pos, ns, owner, paramName, paramSecond, specialization;
     unsigned nfunc, nlocal, nrecord, nconstant, nnodes, budget;
     unsigned loops, switches, ncase, cases[128], scopeBase, breaks;
-    bool integerOnly;
+    bool integerOnly, msvcExport;
     unsigned nptr;
     Pointer pointers[128];
     Signature signatures[32];
@@ -68,6 +74,7 @@ struct Parser {
 #include "gpu_cpp_classes.inl"
 #include "gpu_cpp_dispatch.inl"
 #include "gpu_cpp_templates.inl"
+#include "gpu_cpp_msvc.inl"
 #include "gpu_cpp_vector.inl"
 #include "gpu_cpp_objects.inl"
 #include "gpu_cpp_lifetime.inl"
@@ -103,11 +110,43 @@ struct Parser {
         return true;
     }
     __device__ bool same(unsigned a,unsigned b) const {
-        if (!a || !b) return a==b;
+        if (!a || !b || ((a|b)&Nested)) return a==b;
         if (ts.d_len[a-1]!=ts.d_len[b-1]) return false;
         for (unsigned i=0;i<ts.d_len[a-1];++i)
             if (ts.d_src[ts.d_off[a-1]+i]!=ts.d_src[ts.d_off[b-1]+i]) return false;
         return true;
+    }
+    __device__ unsigned subScope(unsigned parent,unsigned id) {
+        if (!parent || !ok()) return id;
+        for (unsigned i=0;i<scopeCount;++i)
+            if (same(parent,scopeParent[i]) && same(id,scopePart[i])) return Nested|i;
+        if (scopeCount==ScopeLimit) { fail("namespace table exhausted"); return 0; }
+        scopeParent[scopeCount]=parent;
+        scopePart[scopeCount]=id;
+        return Nested|scopeCount++;
+    }
+    __device__ bool separator() {
+        if (kind()!=TK_COLON || pos+1>=ts.total_tokens || ts.d_kind[pos+1]!=TK_COLON) return false;
+        pos+=2;
+        return true;
+    }
+    __device__ void qualify(unsigned& scope,unsigned& id) {
+        scope=id; id=ident();
+        while (separator()) { scope=subScope(scope,id); id=ident(); }
+    }
+    __device__ void namespaceName(unsigned scope,bool msvc=false) {
+        unsigned parts[MaxDepth], n=0;
+        while (scope&Nested) {
+            if (n==MaxDepth-1) { fail("namespace nesting limit"); return; }
+            unsigned i=scope&~Nested;
+            parts[n++]=scopePart[i];
+            scope=scopeParent[i];
+        }
+        parts[n++]=scope;
+        for (unsigned i=0;i<n;++i) {
+            name(parts[msvc?i:n-1-i],!msvc);
+            if (msvc) ch('@');
+        }
     }
     __device__ unsigned ident() {
         if (!take(TK_IDENT)) { fail("expected identifier"); return 0; }
@@ -133,6 +172,9 @@ struct Parser {
     __device__ void templateSuffix(unsigned args) {
         if (!args) return;
         ch('T');
+        if (args&(IntArg|BoolArg)) {
+            ch(args&IntArg?'i':'b'); num(args&ValueMask); ch('_'); return;
+        }
         while (args) {
             unsigned t=args&255;
             if (record(t)) { ch('S'); name(records[t-Record].name,true); }
@@ -144,7 +186,7 @@ struct Parser {
     __device__ void symbol(const Function& f) {
         if (f.cLink) { name(f.name); return; }
         text("gcpp_");
-        if (f.ns) { ch('N'); name(f.ns,true); }
+        if (f.ns) { ch('N'); namespaceName(f.ns); }
         if (f.owner) { ch('M'); name(records[f.owner-Record].name,true); templateSuffix(records[f.owner-Record].arguments); }
         ch(f.ctor?'C':f.dtor?'D':'F'); name(f.name,true); ch('_');
         if (!f.owner) templateSuffix(f.specialization);
@@ -162,7 +204,7 @@ struct Parser {
                 ch('C'); num(t-Callback); ch('_');
             } else if (record(t)) {
                 const Aggregate& r=records[t-Record];
-                if (r.ns) { ch('N'); name(r.ns,true); }
+                if (r.ns) { ch('N'); namespaceName(r.ns); }
                 ch('S'); name(r.name,true); templateSuffix(r.arguments);
             } else ch(typeCode(t));
         }
@@ -241,7 +283,7 @@ struct Parser {
     // The extra floating specializations must not invalidate a previously
     // valid integer template just because its body needs integer operations.
     __device__ void requireInteger(const char* why) {
-        if (!owner && (floating(specialization&255) || floating(specialization>>8))) integerOnly=true;
+        if (!owner && !(specialization&(IntArg|BoolArg)) && (floating(specialization&255) || floating(specialization>>8))) integerOnly=true;
         else fail(why);
     }
     __device__ unsigned scalar() {
@@ -283,7 +325,7 @@ struct Parser {
         unsigned saved=pos, scope=ns;
         if (kind()!=TK_IDENT) return 0;
         unsigned id=ident();
-        if (take(TK_COLON)) { need(TK_COLON,"expected ::"); scope=id; id=ident(); }
+        if (separator()) qualify(scope,id);
         unsigned args=0;
         if (owner && same(records[owner-Record].name,id) && same(scope,ns) && kind()!=TK_LT) return owner;
         for (unsigned i=0;i<nrecord;++i) {
@@ -348,6 +390,7 @@ struct Parser {
                 const Function& f=funcs[i];
                 if (f.dtor || f.ctor!=bool(close) || !same(scope,f.ns) || !same(id,f.name) || f.owner!=nodes[object].type ||
                     f.count!=argc || (spec && f.specialization!=spec) ||
+                    (!spec && (f.specialization&(IntArg|BoolArg))) ||
                     (object && nodes[object].readonly && !f.readonly) || i==best) continue;
                 bool viable=true, better=false, worse=false;
                 for (unsigned j=0;j<argc;++j) {
@@ -441,6 +484,8 @@ struct Parser {
             return node(Literal,Char,ts.d_val[pos-1]);
         }
         if (match("new")) return allocation(depth);
+        if (match("dynamic_cast")) return dynamicCast(depth);
+        if (match("typeid")) return typeIdentity(depth);
         if (match("static_cast")) {
             need(TK_LT,"expected '<' in static_cast");
             bool ro=take(TK_CONST);
@@ -521,8 +566,8 @@ struct Parser {
         }
         unsigned id=ident(), scope=ns;
         if (!ok()) return 0;
-        bool qualified=kind()==TK_COLON && pos+1<ts.total_tokens && ts.d_kind[pos+1]==TK_COLON;
-        if (qualified) { pos+=2; scope=id; id=ident(); }
+        bool qualified=separator();
+        if (qualified) qualify(scope,id);
         if (qualified && word(scope,"std") && word(id,"move")) {
             need(TK_LPAREN,"expected std::move argument");
             unsigned a=expression(0,depth+1);
@@ -559,7 +604,9 @@ struct Parser {
             if (same(k.name,id) && same(k.ns,scope)) return node(Literal,k.type,k.value);
         }
         unsigned spec=0;
-        if (kind()==TK_LT && pos+1<ts.total_tokens &&
+        if (valueId(pos)) {
+            ++pos; spec=literalArgument(); need(TK_GT,"expected end of value argument");
+        } else if (kind()==TK_LT && pos+1<ts.total_tokens &&
             (ts.d_kind[pos+1]==TK_INT_KW || ts.d_kind[pos+1]==TK_UNSIGNED ||
              ts.d_kind[pos+1]==TK_FLOAT_KW || ts.d_kind[pos+1]==TK_DOUBLE)) {
             spec=typeArguments();
@@ -648,7 +695,9 @@ struct Parser {
             unsigned op=kind(), tok=++pos;
             unsigned y=expression(precedence(op)+1,depth+1);
             unsigned l=nodes[x].type, r=nodes[y].type, t=Bool;
-            if (op==TK_LAND || op==TK_LOR) {
+            if (l==TypeIdentity || r==TypeIdentity) {
+                if (l!=r || (op!=TK_EQ && op!=TK_NE)) fail("expected typeid equality comparison");
+            } else if (op==TK_LAND || op==TK_LOR) {
                 if (!scalarValue(l) || !scalarValue(r)) fail("expected scalar operands");
             } else if (op==TK_SHL || op==TK_SHR) {
                 if (!integral(l) || !integral(r)) requireInteger("expected integral shift operands");
@@ -728,6 +777,14 @@ struct Parser {
         if (!ok() || depth>=MaxDepth) { fail("expression tree too deep"); return; }
         const Node& n=nodes[x];
         switch (n.op) {
+        case DynamicCast:
+            text("(("); typeText(n.type); text(")gcpp_cast"); num(info(nodes[n.left].type).base);
+            ch('('); emit(n.left,depth+1); ch(','); num(n.value); text("))");
+            break;
+        case Identity:
+            if (n.left) { ch('('); emit(n.left,depth+1); text(").gcpp_tag"); }
+            else num(n.value);
+            break;
         case Self: text("(*self)"); break;
         case ImplicitCopy: emit(n.left,depth+1); ch('='); emit(n.args[0],depth+1); break;
         case LiveIndex: live(n.value); break;
@@ -1366,6 +1423,7 @@ struct Parser {
         if (f.dynamic) { dispatchSignature(nfunc); text(";\n"); }
         if (f.pure) { ++nfunc; nlocal=0; nconstant=saved; return; }
         if (ns && word(ns,"std") && specialization) text("static ");
+        unsigned signatureStart=result.size;
         typeText(type); specialSignature(f);
         for (unsigned i=0;i<f.count;++i) {
             if (i || owner) ch(',');
@@ -1378,6 +1436,7 @@ struct Parser {
         }
         unsigned signatureEnd=result.size;
         if (!owner && !f.count) text("void");
+        if (msvcExport) exportPrototype(f,signatureStart);
         text("){\n");
         baseReady=false;
         if (ctor) initializers(take(TK_COLON));
@@ -1394,6 +1453,7 @@ struct Parser {
         }
         cleanup(0);
         if (dtor) destroyBase();
+        if (msvcExport && f.escaping) fail("MSVC export cannot propagate GPU exceptions");
         if (f.dynamic && f.escaping) fail("throwing virtual method unsupported");
         if (f.noThrow && f.escaping) fail("exception escapes noexcept function");
         baseReady=false;
@@ -1476,6 +1536,7 @@ struct Parser {
         bool internal=take(TK_STATIC);
         bool inlined=take(TK_INLINE);
         bool ce=match("constexpr");
+        if (msvcExport && (inlined || ce || internal)) fail("expected external MSVC definition");
         bool ro=take(TK_CONST);
         bool isVoid=take(TK_VOID);
         unsigned t=isVoid?Void:scalar();
@@ -1484,7 +1545,7 @@ struct Parser {
         t=stars(t,ro);
         unsigned id=ident();
         if (take(TK_LBRACK)) {
-            if (inlined || nglobal==Locals || !t || managed(t) || pointer(t) || cLink || specialization) {
+            if (msvcExport || inlined || nglobal==Locals || !t || managed(t) || pointer(t) || cLink || specialization) {
                 fail("unsupported file-scope array"); return;
             }
             for (unsigned i=0;i<nglobal;++i)
@@ -1506,20 +1567,28 @@ struct Parser {
             if (match("using")) alias(true);
             else if (take(TK_TYPEDEF)) alias(false);
             else if (match("namespace")) {
-                if (ns) { fail("nested namespace unsupported"); break; }
-                ns=ident(); need(TK_LBRACE,"expected namespace body");
-            } else if (ns && take(TK_RBRACE)) ns=0;
+                if (namespaceDepth==MaxDepth) { fail("namespace nesting limit"); break; }
+                scopeStack[namespaceDepth++]=ns;
+                ns=subScope(ns,ident());
+                while (separator()) ns=subScope(ns,ident());
+                need(TK_LBRACE,"expected namespace body");
+            } else if (namespaceDepth && take(TK_RBRACE)) ns=scopeStack[--namespaceDepth];
             else if (take(TK_STRUCT)) aggregate(false);
             else if (match("class")) aggregate(true);
             else if (match("template")) templateDefinition();
             else {
                 bool cLink=take(TK_EXTERN);
+#ifdef _WIN32
+                if (cLink && match("\"C++\"")) { msvcExport=true; cLink=false; }
+#endif
                 if (cLink && !match("\"C\"")) fail("expected extern C linkage");
                 definition(cLink);
+                msvcExport=false;
             }
         }
         if (ns) fail("unterminated namespace");
         if (!nfunc) fail("expected function definitions");
+        if (ok()) emitCasts();
         if (ok()) emitDispatch();
         if (ok() && exceptions) exceptionCleanup();
         // Keep the TU separator at the end of the body after prefix rotation.

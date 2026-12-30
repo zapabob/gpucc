@@ -256,3 +256,13 @@ reject("struct A final {}; struct B:A{};" "cannot derive from final")
 reject("struct A{virtual int f(){return 1;}}; struct B:virtual A{int f(){return 2;}}; struct C:virtual A{int f(){return 3;}}; struct D:B,C{};" "no unique final overrider")
 reject("template<class T,class T> T f(T x){return x;}" "duplicate template parameter")
 reject("template<class T> struct X{T t;}; void f(){X<int,double> x;}" "class template arity mismatch")
+
+reject("struct A{int x;};struct B:A{};void f(A* p){B* b=dynamic_cast<B*>(p);}" "requires polymorphic source")
+reject("struct A{virtual int f(){return 1;}};struct B:A{};void f(const A* p){B* b=dynamic_cast<B*>(p);}" "removes const")
+
+run(0 "${compiler}" --cxx-backend=gpu -c "${src}/cpp_msvc.cpp" -o msvc_exports.obj)
+run(0 cl /nologo /W4 /WX /std:c++20 /O2 "${src}/cpp_msvc_host.cpp" msvc_exports.obj)
+run(0 ./cpp_msvc_host.exe)
+message(STATUS "${log}")
+reject("struct X{int x;}; extern \"C++\" int f(X& x){return x.x;}" "primitive signature")
+reject("#include <memory>\nvoid f(){std::unique_ptr<int> a;std::unique_ptr<int> b=a;}" "no viable overload")

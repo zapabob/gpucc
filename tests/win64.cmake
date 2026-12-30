@@ -44,6 +44,19 @@ if(DEFINED zstd AND NOT zstd STREQUAL "")
   run(0 cl /nologo /W4 /WX /O2 "${src}/win64_zstd.c" ref.obj error_private.obj)
   run(0 ./win64_zstd.exe)
   message(STATUS "${output}")
+  set(objects)
+  foreach(unit IN ITEMS common/debug common/entropy_common common/error_private
+      common/fse_decompress common/xxhash common/zstd_common decompress/huf_decompress
+      decompress/zstd_ddict decompress/zstd_decompress decompress/zstd_decompress_block)
+    get_filename_component(name "${unit}" NAME)
+    run(0 "${compiler}" --target=win64 -DNDEBUG -DZSTD_DISABLE_ASM=1
+        "-I${zstd}" "-I${zstd}/common" "-I${zstd}/decompress"
+        -c "${zstd}/${unit}.c" -o "dec_${name}.obj")
+    list(APPEND objects "dec_${name}.obj")
+  endforeach()
+  run(0 cl /nologo /O2 /MT "/I${zstd}" "${src}/win64_strata_zstd.c" ${objects})
+  run(0 ./win64_strata_zstd.exe)
+  message(STATUS "${output}")
 endif()
 
 if(DEFINED sqlite AND NOT sqlite STREQUAL "")

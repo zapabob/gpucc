@@ -87,3 +87,13 @@ __global__ void large_tile(int* out, int words) {
 void large(int* out, int words) {
     large_tile<<<1, 64, 65536>>>(out, words);
 }
+
+__device__ __forceinline__ float clamp_product(float v) {
+    return fmaxf(-12.0f, fminf(37.0f, fmaf(v, 2.0f, 1.0f)));
+}
+__global__ void warp_pairs(const float* input, float* output) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float peer = __shfl_xor_sync(0xffffffffu, input[i], 1, 16);
+    float distant = __shfl_xor_sync(0xffffffffu, input[i], 16);
+    output[i] = clamp_product(peer) + distant;
+}

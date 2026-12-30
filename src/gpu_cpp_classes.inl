@@ -77,6 +77,7 @@
         r.alignment=align;
         r.bytes=(size+align-1)/align*align;
         if (r.bytes>1048576) { fail("excessive record layout"); return; }
+        if (r.poly) { castSignature(owner); text(";\n"); }
         if (r.virtuals) {
             text("static void gcpp_bind"); num(owner); ch('('); typeText(owner); text("*self");
             for (unsigned i=0;i<r.virtuals;++i) { ch(','); typeText(r.parent[i]); text("*p"); num(i); }
