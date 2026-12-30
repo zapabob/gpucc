@@ -10,6 +10,7 @@ enum : unsigned { Void, Bool, Char, Int, UInt, Float, Double, Record, Designator
 enum Helper : unsigned {
     Make=1, Storage=2, Checked=4, Sort=8, Reverse=16, Fill=32, Iota=64,
     Find=128, Copy=256, Minimum=512, Maximum=1024, Swap=2048, Sum=4096, Transform=8192,
+    Count=16384, Lower=32768, Upper=65536, Search=131072, MinIt=262144, MaxIt=524288,
     Allocate, Malloc, Calloc, Free, Realloc,
     Size, Empty, Data, End, Front, Back, At, ArrayFill, Capacity, Push, Pop, Clear, Reserve, Resize, Append
 };
@@ -18,14 +19,14 @@ struct Result { unsigned size, body, at; char error[112]; };
 struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; bool fixed=false; };
 // Intern derived types. A nonzero width denotes a pointer to an array row.
 struct Pointer { unsigned base, width; bool readonly; };
-struct Aggregate { unsigned ns, name, count; Var fields[Fields]; };
+struct Aggregate { unsigned ns, name, count; Var fields[Fields]; bool constructed; unsigned destructor; };
 struct Function {
     unsigned ns, owner, name, type, specialization, count, body;
-    bool cLink, constant, readonly;
+    bool cLink, constant, readonly, ctor, dtor, escaping;
     Var params[Args];
 };
 struct Constant { unsigned ns,name,type; uint64_t value; };
-enum Op { StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Binary, Conditional };
+enum Op { Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Binary, Conditional };
 struct Node {
     Op op;
     unsigned type, left, right, args[Args];
@@ -47,7 +48,7 @@ struct Parser {
     Var aliases[32];
     unsigned ncb, nalias, helpers[Record], sums[Record];
     unsigned loopBase[MaxDepth+1], jumpBase[MaxDepth+1];
-    bool heap;
+    bool heap, pairs;
     Function funcs[Functions];
     Var locals[Locals], globals[Locals];
     unsigned nglobal, scopes[Locals];
@@ -56,6 +57,7 @@ struct Parser {
     Node nodes[Nodes];
     char out[262144];
 
+#include "gpu_cpp_lifetime.inl"
 #include "gpu_cpp_library.inl"
 #include "gpu_cpp_runtime.inl"
 
@@ -119,7 +121,7 @@ struct Parser {
         text("gcpp_");
         if (f.ns) { ch('N'); name(f.ns,true); }
         if (f.owner) { ch('M'); name(records[f.owner-Record].name,true); }
-        ch('F'); name(f.name,true); ch('_');
+        ch(f.ctor?'C':f.dtor?'D':'F'); name(f.name,true); ch('_');
         if (f.specialization) { ch('T'); ch(typeCode(f.specialization)); }
         for (unsigned i=0;i<f.count;++i) {
             const Var& v=f.params[i];
@@ -258,7 +260,7 @@ struct Parser {
     }
     __device__ unsigned member(unsigned rec,unsigned id,unsigned object) {
         const Aggregate& r=records[rec-Record];
-        for (unsigned i=0;i<r.count;++i) if (same(r.fields[i].name,id)) {
+        for (unsigned i=0;i<r.count;++i) if (r.name?same(r.fields[i].name,id):word(id,i?"second":"first")) {
             unsigned x=node(Member,r.fields[i].type,i,object);
             nodes[x].lvalue=true;
             nodes[x].readonly=r.fields[i].readonly || (object ? nodes[object].readonly : funcs[nfunc].readonly);
@@ -267,16 +269,16 @@ struct Parser {
         fail("unknown member");
         return 0;
     }
-    __device__ unsigned call(unsigned scope,unsigned id,unsigned object,unsigned spec,unsigned depth) {
+    __device__ unsigned call(unsigned scope,unsigned id,unsigned object,unsigned spec,unsigned depth,unsigned close=0) {
         unsigned x=node(Call,Void,0,object);
         Node& n=nodes[x];
         unsigned argc=0;
-        if (!take(TK_RPAREN)) {
+        if (close!=TK_SEMI && !take(close?close:TK_RPAREN)) {
             do {
                 if (argc==Args) { fail("too many arguments"); return 0; }
                 n.args[argc++]=expression(0,depth+1);
             } while (take(TK_COMMA));
-            need(TK_RPAREN,"expected ')' after arguments");
+            need(close?close:TK_RPAREN,"expected end of arguments");
         }
         unsigned best=Functions;
         // A viable candidate must dominate every other candidate per argument.
@@ -284,7 +286,7 @@ struct Parser {
         for (unsigned pass=0;pass<2;++pass) {
             for (unsigned i=0;i<nfunc && ok();++i) {
                 const Function& f=funcs[i];
-                if (!same(scope,f.ns) || !same(id,f.name) || f.owner!=nodes[object].type ||
+                if (f.dtor || f.ctor!=bool(close) || !same(scope,f.ns) || !same(id,f.name) || f.owner!=nodes[object].type ||
                     f.count!=argc || (spec && f.specialization!=spec) ||
                     (object && nodes[object].readonly && !f.readonly) || i==best) continue;
                 bool viable=true, better=false, worse=false;
@@ -591,6 +593,7 @@ struct Parser {
         if (!ok() || depth>=MaxDepth) { fail("expression tree too deep"); return; }
         const Node& n=nodes[x];
         switch (n.op) {
+        case Temporary: text("gcpp_ret"); num(n.value); break;
         case StringLiteral: name(unsigned(n.value)); break;
         case Library: emitLibrary(n,depth); break;
         case FunctionName: fail("function needs a target signature"); break;
@@ -645,12 +648,17 @@ struct Parser {
             break;
         case Call: {
             const Function& f=funcs[n.value];
+            if (f.escaping && x!=checkedCall) { fail("throwing call requires a whole expression"); break; }
             symbol(f); ch('(');
             if (n.left) { ch('&'); emit(n.left,depth+1); }
             for (unsigned i=0;i<f.count;++i) {
                 if (i || n.left) ch(',');
                 if (f.params[i].ref) reference(n.args[i],depth+1);
                 else emit(n.args[i],depth+1);
+            }
+            if (f.escaping) {
+                if (n.left || f.count) ch(',');
+                ch('&'); payload(serial);
             }
             ch(')');
             break;
@@ -781,6 +789,7 @@ struct Parser {
         emit(x);
     }
     __device__ void aggregateInit(unsigned t,bool global) {
+        if (record(t) && records[t-Record].constructed) { fail("nontrivial array elements unsupported"); return; }
         need(TK_LBRACE,"expected aggregate initializer");
         ch('{');
         const Aggregate& r=records[t-Record];
@@ -848,14 +857,23 @@ struct Parser {
         } else bind(v);
     }
     __device__ void simple(bool forInit=false) {
+        unsigned startStatement=forInit?~0u:result.size;
         bool ce=match("constexpr"), ro=take(TK_CONST);
         if (take(TK_AUTO)) {
             if (ce) fail("constexpr auto unsupported");
-            autoLocal(ro);
+            autoLocal(ro,forInit);
             return;
         }
         unsigned saved=pos;
         if (stdPrefix()) {
+            if (match("pair")) {
+                if (forInit || ce) { fail("expected block-scope pair"); return; }
+                need(TK_LT,"expected pair types");
+                unsigned a=scalar(); need(TK_COMMA,"expected pair separator");
+                unsigned b=scalar(); need(TK_GT,"expected end of pair types");
+                if (!numeric(a) || !numeric(b)) { fail("expected numeric pair"); return; }
+                pairLocal(ident(),ro,a,b); return;
+            }
             if (match("string")) {
                 if (forInit || ce) fail("expected block-scope string");
                 stringLocal(ro); return;
@@ -883,35 +901,42 @@ struct Parser {
             ch('v'); num(nlocal);
             if (take(TK_LBRACK)) {
                 if (ref) { fail("array of references"); return; }
+                if (managed(t)) { fail("nontrivial array elements unsupported"); return; }
                 array(t,id,ro);
                 need(TK_SEMI,"expected ';' after array"); text(";\n");
                 return;
             }
             if (record(t)) {
-                take(TK_ASSIGN);
-                ch('='); aggregateInit(t,false);
+                if (managed(t)) {
+                    if (forInit) { fail("object requires block scope"); return; }
+                    construct(t);
+                } else {
+                    take(TK_ASSIGN);
+                    ch('='); aggregateInit(t,false);
+                }
             } else {
                 need(TK_ASSIGN,"expected initializer");
                 unsigned a=expression();
                 if (ref && !ro && (nodes[a].type!=t || !nodes[a].lvalue || nodes[a].readonly))
                     fail("invalid reference binding");
                 a=convert(t,a);
+                prepare(a,startStatement);
                 ch('=');
                 if (ref) reference(a,0); else emit(a);
             }
             bind({id,t,ref,ro});
         } else {
             if (ce || ro) { fail("expected declaration"); return; }
-            update();
+            update(startStatement);
         }
         need(TK_SEMI,"expected ';' after statement"); text(";\n");
     }
-    __device__ void update() {
+    __device__ void update(unsigned startStatement=~0u) {
         unsigned a=expression();
         const Node& lhs=nodes[a];
         unsigned op=kind();
         if ((lhs.op==Call || lhs.op==Library || lhs.op==Invoke || lhs.op==Prefix || lhs.op==Postfix) &&
-            (op==TK_SEMI || op==TK_RPAREN)) { emit(a); return; }
+            (op==TK_SEMI || op==TK_RPAREN)) { if (!prepare(a,startStatement)) emit(a); return; }
         if (!lhs.lvalue || lhs.readonly || (!numeric(lhs.type) && !pointer(lhs.type) && !callback(lhs.type))) {
             fail("not a writable scalar"); return;
         }
@@ -929,6 +954,7 @@ struct Parser {
         } else if (!numeric(nodes[b].type)) fail("assignment type mismatch");
         else if (op==TK_MOD_ASSIGN && (floating(lhs.type) || floating(nodes[b].type)))
             requireInteger("floating remainder unsupported");
+        prepare(b,startStatement);
         emit(b);
     }
     __device__ void condition() {
@@ -943,6 +969,7 @@ struct Parser {
     }
     __device__ void returnValue() {
         Function& f=funcs[nfunc];
+        unsigned startReturn=result.size;
         bool cleanupNeeded=ownsStorage();
         if (cleanupNeeded) {
             text("{ ");
@@ -951,6 +978,7 @@ struct Parser {
         if (f.type) {
             f.body=expression();
             f.body=convert(f.type,f.body);
+            prepare(f.body,startReturn);
             emit(f.body);
         }
         need(TK_SEMI,"expected ';' after return"); text(";\n");
@@ -1019,6 +1047,8 @@ struct Parser {
         if (!ok() || depth>=MaxDepth) { fail("statement nesting limit"); return false; }
         if (take(TK_SEMI)) { ch(';'); return false; }
         if (kind()==TK_LBRACE) return body(depth);
+        if (match("try")) return tryBlock(depth);
+        if (match("throw")) { raiseException(); return true; }
         if (take(TK_RETURN)) { returnValue(); return true; }
         if (kind()==TK_IDENT && pos+1<ts.total_tokens && ts.d_kind[pos+1]==TK_ADD_ASSIGN) {
             for (unsigned i=nlocal;i>0;--i) if (same(locals[i-1].name,pos+1)) {
@@ -1073,9 +1103,10 @@ struct Parser {
         } else simple();
         return false;
     }
-    __device__ void function(unsigned type,unsigned id,bool ce,bool cLink) {
+    __device__ void function(unsigned type,unsigned id,bool ce,bool cLink,bool ctor=false,bool dtor=false) {
         if (nfunc>=Functions) { fail("too many definitions"); return; }
         Function& f=funcs[nfunc];
+        f.ctor=ctor; f.dtor=dtor;
         f.ns=ns; f.owner=owner; f.type=type; f.name=id; f.constant=ce;
         f.specialization=specialization;
         bool mainFn=!ns && !owner && word(id,"main");
@@ -1121,7 +1152,7 @@ struct Parser {
         f.readonly=owner && take(TK_CONST);
         for (unsigned i=0;i<nfunc;++i) {
             const Function& g=funcs[i];
-            if (!same(g.name,id)) continue;
+            if (g.ctor!=ctor || g.dtor!=dtor || !same(g.name,id)) continue;
             if (g.cLink && f.cLink) fail("duplicate C linkage name");
             if (!same(g.ns,ns) || g.owner!=owner || g.specialization!=specialization || f.count!=g.count) continue;
             bool duplicate=true;
@@ -1131,7 +1162,8 @@ struct Parser {
             }
             if (duplicate) fail("duplicate overload");
         }
-        need(TK_LBRACE,"expected function body");
+        if ((ctor || dtor) && f.readonly) fail("invalid const special member");
+        if (dtor && f.count) fail("destructor takes no arguments");
         typeText(type); symbol(f); ch('(');
         if (owner) { typeText(owner); text("*self"); }
         for (unsigned i=0;i<f.count;++i) {
@@ -1143,8 +1175,11 @@ struct Parser {
             ch('v'); num(i);
             if (width) { text("[]["); num(width); ch(']'); }
         }
+        unsigned signatureEnd=result.size;
         if (!owner && !f.count) text("void");
         text("){\n");
+        if (ctor && take(TK_COLON)) initializers();
+        need(TK_LBRACE,"expected function body");
         if (ce) {
             need(TK_RETURN,"constexpr function requires a single return");
             if (ok()) returnValue();
@@ -1156,6 +1191,7 @@ struct Parser {
         }
         cleanup(0);
         need(TK_RBRACE,"expected end of function"); text("}\n");
+        if (ok() && f.escaping) errorParameter(signatureEnd,owner || f.count);
         ++nfunc; nlocal=0; nconstant=saved;
     }
     __device__ void aggregate(bool isClass) {
@@ -1172,6 +1208,17 @@ struct Parser {
         bool methods=false;
         while (ok() && !take(TK_RBRACE)) {
             if (match("public")) { need(TK_COLON,"expected public:"); continue; }
+            bool dtor=take(TK_TILDE);
+            if (dtor || (kind()==TK_IDENT && same(pos+1,id))) {
+                if (!same(ident(),id)) { fail("wrong special member name"); return; }
+                if (!methods) text("};\n");
+                methods=true;
+                need(TK_LPAREN,"expected special member parameters");
+                if (dtor) r.destructor=nfunc+1;
+                else r.constructed=true;
+                function(Void,id,false,false,!dtor,dtor);
+                continue;
+            }
             bool ro=take(TK_CONST);
             bool isVoid=take(TK_VOID);
             unsigned t=isVoid?Void:scalar();
@@ -1207,7 +1254,7 @@ struct Parser {
         t=stars(t,ro);
         unsigned id=ident();
         if (take(TK_LBRACK)) {
-            if (nglobal==Locals || !t || pointer(t) || cLink || specialization) {
+            if (nglobal==Locals || !t || managed(t) || pointer(t) || cLink || specialization) {
                 fail("unsupported file-scope array"); return;
             }
             for (unsigned i=0;i<nglobal;++i)

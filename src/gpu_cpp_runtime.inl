@@ -8,6 +8,12 @@
         }
     }
     __device__ void runtime() {
+        if (pairs) for (unsigned i=0;i<nrecord;++i) if (!records[i].name) {
+            typeText(Record+i); text("{ ");
+            typeText(records[i].fields[0].type); text("f0; ");
+            typeText(records[i].fields[1].type); text("f1; };\n");
+        }
+        if (exceptions) text("struct gcpp_exception { int tag; double value; };\n");
         for (unsigned i=0;i<ncb;++i) {
             const Signature& s=signatures[i];
             text("typedef "); typeText(s.result); text("(*gcpp_cb"); num(i); text(")(");
@@ -155,6 +161,28 @@ static void gcpp_sort$(@* p,@* last,gcpp_cmp$ cmp) {
     }
 }
 )c");
+            if (mask & Count) instantiate(t,"static int gcpp_count$(@* p,@* e,@x){int n=0;while(p!=e){if(*p==x)++n;++p;}return n;}\n");
+            if (mask & (Lower|Search)) instantiate(t,R"c(
+static @* gcpp_lower$(@* p,@* e,@x) {
+    while (p!=e) {
+        @* m=p+(e-p)/2;
+        if (*m<x) p=m+1; else e=m;
+    }
+    return p;
+}
+)c");
+            if (mask & Upper) instantiate(t,R"c(
+static @* gcpp_upper$(@* p,@* e,@x) {
+    while (p!=e) {
+        @* m=p+(e-p)/2;
+        if (x<*m) e=m; else p=m+1;
+    }
+    return p;
+}
+)c");
+            if (mask & Search) instantiate(t,"static int gcpp_search$(@* p,@* e,@x){p=gcpp_lower$(p,e,x);return p!=e && !(x<*p);}\n");
+            if (mask & MinIt) instantiate(t,"static @* gcpp_minit$(@* p,@* e){@* r=p;while(p!=e){if(*p<*r)r=p;++p;}return r;}\n");
+            if (mask & MaxIt) instantiate(t,"static @* gcpp_maxit$(@* p,@* e){@* r=p;while(p!=e){if(*r<*p)r=p;++p;}return r;}\n");
             if (mask & Transform) instantiate(t,"typedef @(*gcpp_map$)(@);\nstatic @* gcpp_transform$(@* p,@* e,@* d,gcpp_map$ fn){while(p!=e){*d=fn(*p);++d;++p;}return d;}\n");
             if (mask & Reverse) instantiate(t,"static void gcpp_reverse$(@* p,@* e){while(p!=e){--e;if(p==e)break;@x=*p;*p=*e;*e=x;++p;}}\n");
             if (mask & Fill) instantiate(t,"static void gcpp_fill$(@* p,@* e,@x){while(p!=e){*p=x;++p;}}\n");

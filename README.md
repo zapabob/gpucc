@@ -153,7 +153,7 @@ int main() {
 - `main` and `extern "C"` keep their link names. Other functions use private
   `gcpp_` spelling for namespace, owner, name, specialization and parameter
   types. Use C linkage for MSVC interop. Native C++ ABI compatibility,
-  user-defined constructors and destructors, inheritance, exceptions,
+  inheritance, native exception interoperability,
   `long double` and general C++ syntax are outside this subset.
 
 #### Heap allocation and standard library subset
@@ -185,7 +185,35 @@ not parse a vendor STL or export its container ABI. See the
   early returns and loop jumps. Container copying and nesting are unsupported.
 - Use matching numeric pointer ranges with `std::sort` (optional binary
   bool comparator), `reverse`, `copy`, unary `transform`, `find`, `fill`,
-  `iota` and `accumulate`. Scalar `min`, `max` and `swap` are also available.
+  `iota` and `accumulate`. Search operations include `count`, `min_element`,
+  `max_element`, `lower_bound`, `upper_bound` and `binary_search`. Pass a
+  sorted range to the last three. Use `cbegin()` and `cend()` for read-only
+  iterators. Scalar `min`, `max` and `swap` are also available.
+- A local `std::pair<int, double> p{1, 2.5};` or
+  `auto p = std::make_pair(1, 2.5);` exposes `first` and `second`.
+  Both elements must be numeric.
+
+#### Object lifetime and scalar exceptions
+
+Define public inline constructors and a parameterless destructor after the
+fields. Constructors can be overloaded and use member initializer lists.
+The compiler initializes fields in declaration order and destroys completed
+local objects in reverse order on scope exit, loop jumps, return and exception
+propagation. A failed constructor leaves its object unconstructed. Use
+block-scope objects for these types. Arrays, heap allocation, copying and
+nested nontrivial members are unsupported for them.
+
+Use `try`, `throw value;`, typed `catch`, `catch (...)` and `throw;` for
+numeric scalars. Handlers match the exact type by value or const reference.
+A private function that propagates an exception receives an internal error
+parameter. Call it in a standalone statement or as a complete initializer,
+assignment RHS or return expression. Use a temporary before combining its
+result with another expression. Such functions cannot be callbacks.
+An exception leaving a destructor, `main` or an `extern "C"` entry point
+aborts the process. CRT allocation failures and container bounds failures
+retain the behavior described above. There is no native MSVC exception
+unwinding or support for exception classes. See the
+[lifetime and exception example](tests/cpp_lifetime.cpp).
 - Per input limits include 128 function definitions after specialization,
   8 parameters per function, 64 local names, 32 aggregates of up to 16 fields,
   4095 expression nodes, 128 derived pointer types, 128 active case labels,

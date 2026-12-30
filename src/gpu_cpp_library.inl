@@ -56,7 +56,7 @@
         const Signature& sig=signatures[t-Callback];
         for (unsigned i=0;i<nfunc;++i) {
             const Function& f=funcs[i];
-            if (f.owner || f.specialization || !same(f.ns,n.left) || !same(f.name,n.value) ||
+            if (f.escaping || f.owner || f.specialization || !same(f.ns,n.left) || !same(f.name,n.value) ||
                 f.type!=sig.result || f.count!=sig.count) continue;
             unsigned j=0;
             while (j<f.count && !f.params[j].ref && f.params[j].type==sig.args[j]) ++j;
@@ -96,6 +96,7 @@
         unsigned t=scalar();
         if (!t) t=lookupRecord();
         if (!elementType(t) && !record(t)) { fail("expected scalar or aggregate after new"); return 0; }
+        if (managed(t)) { fail("nontrivial new unsupported"); return 0; }
         bool array=take(TK_LBRACK);
         unsigned count=array?expression(0,depth+1):node(Literal,Int,1);
         if (array) need(TK_RBRACK,"expected ']' after allocation count");
@@ -120,6 +121,7 @@
         if (take(TK_LBRACK)) need(TK_RBRACK,"expected delete[]");
         unsigned x=expression(6,0);
         unsigned t=nodes[x].type;
+        if (pointer(t) && managed(info(t).base)) fail("nontrivial delete unsupported");
         if (t!=Null && (!pointer(t) || !info(t).base || nodes[x].extent))
             fail("delete requires an object pointer");
         heap=true;
@@ -137,7 +139,9 @@
         return count;
     }
     __device__ unsigned builtin(unsigned id,unsigned depth) {
-        unsigned op=word(id,"transform")?Transform:word(id,"sort")?Sort:word(id,"reverse")?Reverse:word(id,"fill")?Fill:
+        unsigned op=word(id,"count")?Count:word(id,"lower_bound")?Lower:word(id,"upper_bound")?Upper:
+            word(id,"binary_search")?Search:word(id,"min_element")?MinIt:word(id,"max_element")?MaxIt:
+            word(id,"transform")?Transform:word(id,"sort")?Sort:word(id,"reverse")?Reverse:word(id,"fill")?Fill:
             word(id,"find")?Find:word(id,"copy")?Copy:word(id,"iota")?Iota:
             word(id,"accumulate")?Sum:word(id,"min")?Minimum:word(id,"max")?Maximum:
             word(id,"swap")?Swap:word(id,"malloc")?Malloc:word(id,"free")?Free:
@@ -148,6 +152,7 @@
         unsigned count=arguments(n.args,depth);
         unsigned expected=op==Malloc || op==Free?1:op==Fill || op==Copy || op==Find ||
                           op==Iota || op==Sum?3:2;
+        if (op==Count || op==Lower || op==Upper || op==Search) expected=3;
         if (op==Transform) expected=4;
         if (op==Sort && count==3) expected=3;
         if (!ok() || count!=expected) { fail("wrong library argument count"); return 0; }
@@ -172,7 +177,7 @@
             if (!pointer(t) || t!=b.type || !elementType(info(t).base) || info(t).width) {
                 fail("expected matching scalar iterators"); return 0;
             }
-            if (info(t).readonly && op!=Sum && op!=Find && op!=Copy && op!=Transform) fail("algorithm requires mutable range");
+            if (info(t).readonly && op<Count && op!=Sum && op!=Find && op!=Copy && op!=Transform) fail("algorithm requires mutable range");
             t=info(t).base;
             if (op==Transform || (op==Sort && count==3)) {
                 Signature sig{};
@@ -182,7 +187,11 @@
                 unsigned slot=count-1;
                 n.args[slot]=convert(intern(sig),n.args[slot]);
             }
-            if (op==Sum) {
+            if (op==MinIt || op==MaxIt) n.type=a.type;
+            else if (op==Count || op==Lower || op==Upper || op==Search) {
+                n.type=op==Count?Int:op==Search?Bool:a.type;
+                n.args[2]=convert(t,n.args[2]);
+            } else if (op==Sum) {
                 if (!elementType(c.type)) { fail("expected scalar accumulator"); return 0; }
                 n.type=c.type; sums[t]|=1u<<c.type;
             } else if (op==Copy || op==Transform) {
@@ -279,10 +288,11 @@
         need(TK_DOT,"expected container member or subscript");
         unsigned id=ident();
         need(TK_LPAREN,"expected container method");
-        unsigned op=v.fixed && word(id,"fill")?ArrayFill:word(id,"size")?Size:word(id,"empty")?Empty:word(id,"data") || word(id,"begin")?Data:
-            word(id,"end")?End:word(id,"front")?Front:word(id,"back")?Back:word(id,"at")?At:
+        unsigned op=v.fixed && word(id,"fill")?ArrayFill:word(id,"size")?Size:word(id,"empty")?Empty:word(id,"data") || word(id,"begin") || word(id,"cbegin")?Data:
+            word(id,"end") || word(id,"cend")?End:word(id,"front")?Front:word(id,"back")?Back:word(id,"at")?At:
             word(id,"push_back")?Push:word(id,"pop_back")?Pop:word(id,"clear")?Clear:
             word(id,"reserve")?Reserve:word(id,"resize")?Resize:word(id,"capacity")?Capacity:0;
+        if (word(id,"cbegin") || word(id,"cend")) p=ptr(t,true);
         if (t==Char && word(id,"length")) op=Size;
         if (t==Char && word(id,"c_str")) { op=Data; p=ptr(Char,true); }
         if (t==Char && word(id,"append")) op=Append;
@@ -354,7 +364,8 @@
             if (op>=Malloc && op<=Realloc)
                 text(op==Malloc?"malloc":op==Calloc?"calloc":op==Free?"free":"realloc");
             else {
-                helper(op==Transform?"transform":op==Sort?"sort":op==Reverse?"reverse":op==Find?"find":op==Copy?"copy":
+                helper(op==Count?"count":op==Lower?"lower":op==Upper?"upper":op==Search?"search":
+                       op==MinIt?"minit":op==MaxIt?"maxit":op==Transform?"transform":op==Sort?"sort":op==Reverse?"reverse":op==Find?"find":op==Copy?"copy":
                        op==Fill?"fill":op==Iota?"iota":op==Minimum?"min":op==Maximum?"max":
                        op==Swap?"swap":"sum",t);
                 if (op==Sum) ch(typeCode(n.type));
@@ -370,12 +381,18 @@
         }
     }
     __device__ bool ownsStorage() {
-        for (unsigned i=0;i<nlocal;++i) if (vectorType(locals[i].type)) return true;
+        for (unsigned i=0;i<nlocal;++i) if (vectorType(locals[i].type) || managed(locals[i].type)) return true;
         return false;
     }
     __device__ void cleanup(unsigned base) {
-        for (unsigned i=nlocal;i>base;--i) if (vectorType(locals[i-1].type)) {
-            text("free("); data(i-1); text(");\n");
+        for (unsigned i=nlocal;i>base;--i) {
+            unsigned t=locals[i-1].type;
+            if (vectorType(t)) {
+                text("free("); data(i-1); text(");\n");
+            } else if (record(t) && records[t-Record].destructor) {
+                symbol(funcs[records[t-Record].destructor-1]);
+                text("(&"); localName(i-1); text(");\n");
+            }
         }
     }
     __device__ void loopBody(unsigned depth) {
@@ -385,18 +402,60 @@
         --loops;
     }
 
-    __device__ void autoLocal(bool ro) {
+    // A local pair is a two-field record. Keep the actual field types for
+    // member access instead of converting the pair to a common scalar type.
+    __device__ void pairLocal(unsigned id,bool ro,unsigned a=0,unsigned b=0) {
+        unsigned x=0,y=0;
+        bool deduce=!a;
+        if (!deduce) {
+            bool assign=take(TK_ASSIGN);
+            if (assign && kind()!=TK_LBRACE) {
+                if (!stdPrefix() || !match("make_pair")) { fail("expected std::make_pair"); return; }
+            }
+        }
+        bool braces=!deduce && take(TK_LBRACE);
+        if (braces || take(TK_LPAREN)) {
+            unsigned end=braces?TK_RBRACE:TK_RPAREN;
+            if (deduce || !take(end)) {
+                x=expression(); need(TK_COMMA,"expected pair separator");
+                y=expression(); need(end,"expected end of pair");
+            }
+        } else if (deduce) { fail("expected make_pair arguments"); return; }
+        if (deduce) { a=nodes[x].type; b=nodes[y].type; }
+        if (!numeric(a) || !numeric(b)) { fail("expected numeric pair"); return; }
+        unsigned i=0;
+        while (i<nrecord && (records[i].name || records[i].fields[0].type!=a ||
+                              records[i].fields[1].type!=b)) ++i;
+        if (i==nrecord) {
+            if (i==Records) { fail("too many aggregate types"); return; }
+            Aggregate& r=records[nrecord++];
+            r.count=2; r.fields[0].type=a; r.fields[1].type=b;
+            pairs=true;
+        }
+        typeText(Record+i); localName(nlocal); text("={");
+        if (x) { emit(convert(a,x)); ch(','); emit(convert(b,y)); }
+        else ch('0');
+        text("};\n");
+        need(TK_SEMI,"expected ';' after pair");
+        bind({id,Record+i,false,ro});
+    }
+    __device__ void autoLocal(bool ro,bool forInit) {
         bool star=take(TK_STAR);
         bool ref=!star && take(TK_AMP);
         unsigned id=ident();
         need(TK_ASSIGN,"expected auto initializer");
+        unsigned saved=pos;
+        if (!ref && !star && !forInit && stdPrefix() && match("make_pair")) {
+            pairLocal(id,ro); return;
+        }
+        pos=saved;
         unsigned x=expression();
         unsigned t=nodes[x].type;
         if (nodes[x].op==FunctionName) {
             unsigned match=Functions;
             for (unsigned i=0;i<nfunc;++i) {
                 const Function& f=funcs[i];
-                if (f.owner || f.specialization || !same(f.name,nodes[x].value) || !same(f.ns,nodes[x].left)) continue;
+                if (f.escaping || f.owner || f.specialization || !same(f.name,nodes[x].value) || !same(f.ns,nodes[x].left)) continue;
                 if (match!=Functions) fail("auto requires a unique function");
                 match=i;
             }
@@ -415,6 +474,7 @@
             Pointer p=info(t); t=ptr(p.base,true,p.width); ro=false;
         }
         if (ref) ro|=nodes[x].readonly;
+        prepare(x,forInit?~0u:result.size);
         typeText(t); if (ref) ch('*'); localName(nlocal); ch('=');
         if (ref) reference(x,0); else emit(x);
         need(TK_SEMI,"expected ';' after auto"); text(";\n");

@@ -177,3 +177,23 @@ reject("void f(){const std::vector<int> v={1}; v.push_back(2);}" "cannot mutate 
 reject("void f(int* a,double* b){std::sort(a,b);}" "expected matching scalar iterators")
 reject("void f(){std::array<int,0> a{};}" "invalid std::array extent")
 reject("void f(){std::vector<int> v; v.unknown();}" "unsupported container member")
+
+run(0 "${compiler}" -c "${src}/cpp_lifetime.cpp" -o life.obj)
+run(0 cl /nologo /MTd /EHsc /W4 /WX /std:c++17 /O2 /c
+    /Dunwind=ref_unwind /Dlifetime=ref_lifetime /Dconstructing=ref_constructing /Dsearches=ref_searches
+    /Foref_life.obj "${src}/cpp_lifetime.cpp")
+run(0 cl /nologo /MTd /W4 /WX /std:c++17 /O2 "${src}/cpp_lifetime_host.cpp" ref_life.obj life.obj)
+run(0 ./cpp_lifetime_host.exe)
+message(STATUS "${log}")
+
+reject("struct A{int x; A(int n):x(n),x(1){}};" "duplicate initializer")
+reject("struct A{int x; ~A(int n){}};" "destructor takes no arguments")
+reject("struct A{int x; A(int n):x(n){}}; void f(){A a;}" "no viable overload")
+reject("struct A{int x; ~A(){}}; void f(){A a[2];}" "nontrivial array")
+reject("void f(){throw;}" "rethrow outside catch")
+reject("void f(){try{} catch(...){} catch(int){}}" "catch-all must be last")
+reject("void f(){try{} catch(int){} catch(int){}}" "duplicate catch type")
+reject("void f(){try{} }" "expected catch")
+reject("int f(){throw 4;} int g(){return 2+f();}" "throwing call requires")
+reject("void f(){const std::pair<int,int> p{1,2};p.second=3;}" "writable scalar")
+reject("void f(){std::vector<int> v;std::sort(v.cbegin(),v.cend());}" "mutable range")
