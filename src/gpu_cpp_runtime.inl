@@ -23,10 +23,15 @@
         }
         if (heap) text(R"c(
 void* malloc(unsigned long long);
+void* memset(void*,int,unsigned long long);
 void* calloc(unsigned long long,unsigned long long);
 void* realloc(void*,unsigned long long);
 void free(void*);
 void abort(void);
+static unsigned gcpp_index(unsigned n,long long i) {
+    if (i<0 || i>=n) abort();
+    return (unsigned)i;
+}
 static void* gcpp_alloc(long long n, unsigned size, int zero, int optional) {
     void* p = 0;
     if (n >= 0 && n <= 2147483647) {

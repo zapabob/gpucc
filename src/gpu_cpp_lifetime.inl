@@ -2,11 +2,21 @@
     __device__ bool managed(unsigned t) {
         return record(t) && (records[t-Record].constructed || records[t-Record].destructor);
     }
-    __device__ void initializers() {
+    __device__ void initializers(bool list) {
         unsigned values[Fields]={};
         const Aggregate& r=records[owner-Record];
-        do {
+        bool explicitBase=false;
+        unsigned baseCall=0;
+        if (list) do {
             unsigned id=ident(), i=0;
+            if (r.base && same(id,records[r.base-Record].name)) {
+                if (explicitBase) { fail("duplicate base initializer"); return; }
+                explicitBase=true;
+                unsigned close=ctorClose();
+                if (close==TK_SEMI) { fail("expected base initializer"); return; }
+                baseCall=baseCtor(close);
+                continue;
+            }
             while (i<r.count && !same(id,r.fields[i].name)) ++i;
             if (i==r.count || values[i]) { fail("unknown or duplicate initializer"); return; }
             bool brace=take(TK_LBRACE);
@@ -19,6 +29,7 @@
                 need(end,"expected end of initializer");
             }
         } while (take(TK_COMMA));
+        if (ok() && r.base) startBase(explicitBase?baseCall:baseCtor(TK_SEMI));
         // C++ initializes members in declaration order.
         for (unsigned i=0;i<r.count;++i) if (values[i]) {
             text("self->f"); num(i); ch('='); emit(values[i]); text(";\n");
@@ -31,11 +42,12 @@
             if (kind()==TK_LBRACE) { ch('='); aggregateInit(t,false); }
             return;
         }
-        unsigned close=take(TK_LPAREN)?TK_RPAREN:take(TK_LBRACE)?TK_RBRACE:TK_SEMI;
+        unsigned supplied=take(TK_ASSIGN)?expression():0;
+        unsigned close=supplied?TK_SEMI:ctorClose();
         if (nlocal==Locals) { fail("too many locals"); return; }
         locals[nlocal]=Var{};
         unsigned obj=node(Local,t,nlocal);
-        unsigned x=call(r.ns,r.name,obj,0,0,close);
+        unsigned x=call(r.ns,r.name,obj,0,0,close,supplied);
         text(";\n"); if (!prepare(x,result.size)) emit(x);
     }
 
@@ -66,6 +78,7 @@
                 payload(src); text(".object=0;");
             }
             cleanup(0);
+            if (f.ctor && baseReady) destroyBase();
             if (f.cLink || f.dtor) text("abort();\n");
             text(f.type?"return 0;\n":"return;\n");
         }
@@ -102,7 +115,16 @@
         unsigned obj=++serial;
         typeText(t); ch('*'); tempName(obj); text("=("); typeText(t);
         text("*)gcpp_alloc(1,"); num(byteSize(t)); text(",1,0);\n");
-        if (source) {
+        const Aggregate& r=records[t-Record];
+        if (source && (r.copyCtor || r.moveCtor)) {
+            if (nodes[source].op==Local && !locals[nodes[source].value].ref) nodes[source].moved=true;
+            unsigned x=call(r.ns,r.name,node(CurrentElement,t,obj),0,0,TK_SEMI,source);
+            text("unsigned "); live(obj); text("=0;\n");
+            locals[nlocal++]={0,Void,false,false,0,false,false,PendingObject,obj};
+            if (!prepare(x,result.size)) { emit(x); text(";\n"); }
+            --nlocal;
+        } else if (source) {
+            if (r.base) { fail("expected explicit derived copy or move constructor"); return; }
             if (!nodes[source].lvalue) { fail("expected named exception object"); return; }
             // A subscript such as items[i++] must be evaluated just once.
             typeText(t); text("*gcpp_source"); num(obj); text("=&("); emit(source); text(");\n");
@@ -163,6 +185,9 @@
         if (t==StdException) { text(">="); num(t); }
         else {
             text("=="); num(t);
+            if (record(t)) for (unsigned i=0;i<nrecord;++i) if (derives(Record+i,t)) {
+                text("||"); payload(id); text(".tag=="); num(Record+i);
+            }
             if (t==LogicError || t==RuntimeError) {
                 text("||("); payload(id); text(".tag>="); num(t==LogicError?InvalidArgument:OverflowError);
                 text("&&"); payload(id); text(".tag<="); num(t==LogicError?DomainError:RangeError); ch(')');
@@ -180,7 +205,14 @@
             if (ref) { text("=("); typeText(t); text("*)"); payload(id); text(".object;\n"); }
             else {
                 text(";\n");
-                for (unsigned j=0;j<records[t-Record].count;++j) {
+                const Aggregate& r=records[t-Record];
+                if (r.copyCtor) {
+                    const Function& copy=funcs[r.copyCtor-1];
+                    if (copy.escaping) { fail("throwing exception parameter copy unsupported"); return; }
+                    symbol(copy); text("(&"); localName(nlocal); text(",("); typeText(t);
+                    text("*)"); payload(id); text(".object);\n");
+                } else if (r.moveCtor || r.base) fail("expected copyable exception parameter");
+                else for (unsigned j=0;j<r.count;++j) {
                     localName(nlocal); text(".f"); num(j); text("=(("); typeText(t); text("*)");
                     payload(id); text(".object)->f"); num(j); text(";\n");
                 }

@@ -61,6 +61,8 @@ if(BUILD_TESTING)
     add_test(NAME coff_overflow COMMAND coff_test)
     add_test(NAME cpp_subset COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
              -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_subset.cmake")
+    add_test(NAME cpp_vendor COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_vendor.cmake")
     add_test(NAME win64_abi COMMAND "${CMAKE_COMMAND}"
       "-Dcompiler=$<TARGET_FILE:gpucc>" "-Dzstd=${GPUCC_ZSTD_DIR}"
       "-Dsqlite=${GPUCC_SQLITE_DIR}"

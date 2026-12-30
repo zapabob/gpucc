@@ -1,7 +1,7 @@
 // Methods of gpucc_cpp::Parser. Function pointer types are structural, so
 // separate aliases with the same signature share a generated C typedef.
     __device__ bool callback(unsigned t) { return t>=Callback && t<Callback+ncb; }
-    __device__ bool vectorType(unsigned t) { return t>Vector && t<Vector+Record; }
+    __device__ bool vectorType(unsigned t) { return t>Vector && t<Vector+Record+nrecord; }
     __device__ bool startsCallback() {
         return kind()==TK_LPAREN && pos+1<ts.total_tokens && ts.d_kind[pos+1]==TK_STAR;
     }
@@ -251,8 +251,8 @@
     __device__ void container(bool fixed,bool ro) {
         need(TK_LT,"expected '<' for container");
         unsigned t=scalar();
-        if (!t && fixed) t=lookupRecord();
-        if (!elementType(t) && !managed(t)) { fail("expected numeric container element"); return; }
+        if (!t) t=lookupRecord();
+        if (!elementType(t) && !record(t)) { fail("expected numeric container element"); return; }
         unsigned count=0;
         if (fixed) {
             need(TK_COMMA,"expected std::array extent");
@@ -265,6 +265,7 @@
         need(TK_GT,"expected '>' for container");
         unsigned id=ident(), i=nlocal;
         if (!ok() || i==Locals) { fail("too many locals"); return; }
+        if (record(t) && !fixed) { objectVector(t,id,ro); return; }
         if (managed(t)) {
             typeText(t); localName(i); objectArray(t,id,ro,count,true); return;
         }
@@ -319,7 +320,7 @@
         if (t==Char && word(id,"length")) op=Size;
         if (t==Char && word(id,"c_str")) { op=Data; p=ptr(Char,true); }
         if (t==Char && word(id,"append")) op=Append;
-        if (record(t) && (op==ArrayFill || op==At)) { fail("unsupported object array member"); return 0; }
+        if (record(t) && (op==ArrayFill || op>Capacity)) { fail("unsupported object container expression"); return 0; }
         if (!op || (v.fixed && op>=Capacity)) { fail("unsupported container member"); return 0; }
         if (v.readonly && (op>Capacity || op==ArrayFill)) fail("cannot mutate const container");
         unsigned x=libraryNode(op,Void,t,i);
@@ -377,7 +378,11 @@
         } else if (op==Capacity) { localName(i); text(".capacity"); }
         else if (op==Empty) { text("(!"); sizeExpr(i); ch(')'); }
         else if (record(t) && (op==Front || op==Back)) {
-            data(i); ch('['); num(op==Front?0:locals[i].extent-1); ch(']');
+            data(i); ch('[');
+            if (op==Front) ch('0'); else { sizeExpr(i); text("-1"); }
+            ch(']');
+        } else if (record(t) && op==At) {
+            data(i); text("[gcpp_index("); sizeExpr(i); ch(','); emit(n.args[0],depth+1); text(")]");
         } else if (op==At || op==Front || op==Back) {
             text("(*"); helper("at",t); ch('('); data(i); ch(','); sizeExpr(i); ch(',');
             if (op==At) emit(n.args[0],depth+1);
@@ -434,7 +439,9 @@
         for (unsigned i=nlocal;i>base;--i) {
             Var v=locals[i-1];
             unsigned t=v.type;
-            if (v.lifetime==CatchOwner) {
+            if (v.lifetime==TailStorage || v.lifetime==Relocating) {
+                rollbackVector(v);
+            } else if (v.lifetime==CatchOwner) {
                 text("gcpp_drop(&"); payload(v.guard); text(");\n");
             } else if (v.lifetime==PendingObject) {
                 text("free("); tempName(v.guard); text(");\n");
@@ -442,6 +449,7 @@
                 destroyElements(info(t).base,v.guard,v.lifetime==HeapElements);
             } else if (v.ref) continue;
             else if (vectorType(t)) {
+                if (record(t-Vector)) shrinkVector(i-1,t-Vector,0);
                 text("free("); data(i-1); text(");\n");
             } else if (record(t) && records[t-Record].destructor) {
                 symbol(funcs[records[t-Record].destructor-1]);

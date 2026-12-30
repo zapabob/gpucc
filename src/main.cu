@@ -69,6 +69,8 @@ struct CliOpts {
     int ptx_sm = 0;
     bool emit_host = false;
     bool cpp = false;
+    bool host_cpp = false;
+    std::string cpp_std = "c++20";
     bool profile = false;
     bool compile_only = false;
     bool nostdinc = false;
@@ -127,6 +129,7 @@ static void print_usage(FILE* fp) {
         "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
         "\n"
         "Common options:\n"
+        "  --cxx-backend=host     Use installed C++ toolchain and vendor STL (-std=c++17/20/23)\n"
         "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
         "  --ptx, -ptx            Emit device PTX for one .cu file (automatic for .cu)\n"
@@ -185,6 +188,15 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a.rfind("--target=", 0) == 0) return false;
         if (!a.empty() && a[0] != '-') std::replace(a.begin(), a.end(), '\\', '/');
 #endif
+        if (a.rfind("--cxx-backend=",0)==0) {
+            if (a!="--cxx-backend=host" && a!="--cxx-backend=gpu") return false;
+            opt.host_cpp=a=="--cxx-backend=host";
+            continue;
+        }
+        if (a.rfind("-std=c++",0)==0) {
+            opt.cpp_std=a.substr(5);
+            continue;
+        }
         if (a == "--ptx" || a == "-ptx" || a == "--emit-host") {
             if (a == "--emit-host") opt.emit_host = true;
             if (!opt.ptx_sm) opt.ptx_sm = 86;
@@ -255,6 +267,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (has_suffix(input, ".cu") && !opt.ptx_sm) opt.ptx_sm = 86;
     for (const auto& input : opt.inputs)
         if (has_suffix(input,".cpp") || has_suffix(input,".cc") || has_suffix(input,".cxx")) opt.cpp=true;
+    if (opt.host_cpp && !opt.cpp) {
+        fprintf(stderr,"gpucc: host C++ backend requires a C++ source\n");
+        return false;
+    }
     if (opt.cpp) {
         if (opt.inputs.size()!=1 || opt.ptx_sm || opt.arch!=ARCH_D_IR_PIPELINE) {
             fprintf(stderr,"gpucc: C++ requires one source and Arch D\n");
@@ -265,6 +281,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr,"gpucc: C++ output would overwrite input\n");
             return false;
         }
+        if (opt.host_cpp) return true;
         if (!opt.nostdinc) opt.inc_dirs.push_back(opt.builtin_inc+"/cpp");
         opt.defines.push_back("__cplusplus=201703L");
     }
@@ -1503,6 +1520,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     return rc;
 }
 
+#include "host_cpp.hpp"
+
 int main(int argc, char** argv) {
 
 #ifdef _WIN32
@@ -1529,6 +1548,7 @@ int main(int argc, char** argv) {
     }
 
     if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
+    for (int i=1;i<argc;++i) if (!strcmp(argv[i],"--cxx-backend=host")) is_client=false;
     if (is_client) return run_daemon_client(argc, argv, sock_path, false);
     if (is_daemon) return run_daemon_server(sock_path);
 
@@ -1552,5 +1572,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 #endif
+    if (opt.host_cpp) return host_cpp::compile(opt);
     return run_compile_and_link(opt, nullptr);
 }

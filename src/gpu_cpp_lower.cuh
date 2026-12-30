@@ -18,23 +18,23 @@ enum Helper : unsigned {
 };
 struct Signature { unsigned result, count, args[Args]; };
 struct Result { unsigned size, body, at; char error[112]; };
-enum Lifetime { Ordinary, Elements, HeapElements, PendingObject, CatchOwner, Message };
-struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; bool fixed=false; Lifetime lifetime=Ordinary; unsigned guard=0; };
+enum Lifetime { Ordinary, Elements, HeapElements, PendingObject, CatchOwner, Message, TailStorage, Relocating };
+struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; bool fixed=false; Lifetime lifetime=Ordinary; unsigned guard=0; bool rvalue=false; };
 // Intern derived types. A nonzero width denotes a pointer to an array row.
 struct Pointer { unsigned base, width; bool readonly; };
-struct Aggregate { unsigned ns, name, count; Var fields[Fields]; bool constructed; unsigned destructor; };
+struct Aggregate { unsigned ns, name, count; Var fields[Fields]; bool constructed; unsigned destructor, base, copyCtor, moveCtor; };
 struct Function {
     unsigned ns, owner, name, type, specialization, count, body;
-    bool cLink, constant, readonly, ctor, dtor, escaping;
+    bool cLink, constant, readonly, ctor, dtor, escaping, noThrow;
     Var params[Args];
 };
 struct Constant { unsigned ns,name,type; uint64_t value; };
-enum Op { CurrentElement, Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Binary, Conditional };
+enum Op { ImplicitCopy, LiveIndex, BaseObject, CurrentElement, Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Binary, Conditional };
 struct Node {
     Op op;
     unsigned type, left, right, args[Args];
     uint64_t value;
-    bool lvalue, readonly;
+    bool lvalue, readonly, moved;
     unsigned extent;
 };
 
@@ -51,7 +51,7 @@ struct Parser {
     Var aliases[32];
     unsigned ncb, nalias, helpers[Record], sums[Record];
     unsigned loopBase[MaxDepth+1], jumpBase[MaxDepth+1];
-    bool heap, pairs, objectHeap;
+    bool heap, pairs, objectHeap, baseReady;
     Function funcs[Functions];
     Var locals[Locals], globals[Locals];
     unsigned nglobal, scopes[Locals];
@@ -60,6 +60,8 @@ struct Parser {
     Node nodes[Nodes];
     char out[262144];
 
+#include "gpu_cpp_classes.inl"
+#include "gpu_cpp_vector.inl"
 #include "gpu_cpp_objects.inl"
 #include "gpu_cpp_lifetime.inl"
 #include "gpu_cpp_library.inl"
@@ -129,7 +131,7 @@ struct Parser {
         if (f.specialization) { ch('T'); ch(typeCode(f.specialization)); }
         for (unsigned i=0;i<f.count;++i) {
             const Var& v=f.params[i];
-            if (v.ref) ch(v.readonly?'K':'R');
+            if (v.ref) ch(v.rvalue?'O':v.readonly?'K':'R');
             unsigned t=v.type;
             while (pointer(t)) {
                 Pointer p=info(t);
@@ -181,6 +183,7 @@ struct Parser {
     // const is viable, but cannot beat an unqualified exact match.
     __device__ unsigned rank(unsigned dst,const Node& a) {
         if (dst==a.type) return 0;
+        if (derives(a.type,dst)) return 2;
         if (numeric(dst) && numeric(a.type))
             return (dst==Double && a.type==Float) || (dst==Int && (a.type==Bool || a.type==Char)) ? 2 : 3;
         if (dst==Bool && (pointer(a.type) || callback(a.type))) return 4;
@@ -193,6 +196,7 @@ struct Parser {
             if (pointer(a.type)) {
                 Pointer d=info(dst), p=info(a.type);
                 if (d.base==p.base && d.width==p.width && d.readonly) return 1;
+                if (!d.width && !p.width && (!p.readonly || d.readonly) && derives(p.base,d.base)) return 2;
                 if (d.base==Void && (!p.readonly || d.readonly)) return 3;
             }
         }
@@ -201,6 +205,10 @@ struct Parser {
     __device__ unsigned convert(unsigned dst,unsigned x) {
         if (!ok() || nodes[x].type==dst) return x;
         if (rank(dst,nodes[x])==99) { fail("invalid implicit conversion"); return 0; }
+        if (record(dst) && derives(nodes[x].type,dst)) {
+            while (nodes[x].type!=dst && ok()) x=baseObject(nodes[x].type,x);
+            return x;
+        }
         if (callback(dst) && nodes[x].op==FunctionName)
             return node(FunctionAddress,dst,target(dst,nodes[x]));
         return node(Convert,dst,0,x);
@@ -263,21 +271,38 @@ struct Parser {
         return nnodes;
     }
     __device__ unsigned member(unsigned rec,unsigned id,unsigned object) {
-        const Aggregate& r=records[rec-Record];
-        for (unsigned i=0;i<r.count;++i) if (r.name?same(r.fields[i].name,id):word(id,i?"second":"first")) {
-            unsigned x=node(Member,r.fields[i].type,i,object);
-            nodes[x].lvalue=true;
-            nodes[x].readonly=r.fields[i].readonly || (object ? nodes[object].readonly : funcs[nfunc].readonly);
-            return x;
+        while (rec && ok()) {
+            const Aggregate& r=records[rec-Record];
+            for (unsigned i=0;i<r.count;++i) if (r.name?same(r.fields[i].name,id):word(id,i?"second":"first")) {
+                unsigned x=node(Member,r.fields[i].type,i,object);
+                nodes[x].lvalue=true;
+                nodes[x].readonly=r.fields[i].readonly || (object ? nodes[object].readonly : funcs[nfunc].readonly);
+                return x;
+            }
+            if (!r.base) break;
+            object=baseObject(rec,object);
+            rec=r.base;
         }
         fail("unknown member");
         return 0;
     }
-    __device__ unsigned call(unsigned scope,unsigned id,unsigned object,unsigned spec,unsigned depth,unsigned close=0) {
+    __device__ unsigned call(unsigned scope,unsigned id,unsigned object,unsigned spec,unsigned depth,unsigned close=0,unsigned supplied=0) {
+        if (object && !close) {
+            while (ok() && record(nodes[object].type)) {
+                unsigned rec=nodes[object].type;
+                bool found=false;
+                for (unsigned i=0;i<nfunc;++i)
+                    if (funcs[i].owner==rec && same(id,funcs[i].name)) found=true;
+                if (found || !records[rec-Record].base) break;
+                object=baseObject(rec,object);
+                scope=records[nodes[object].type-Record].ns;
+            }
+        }
         unsigned x=node(Call,Void,0,object);
         Node& n=nodes[x];
         unsigned argc=0;
-        if (close!=TK_SEMI && !take(close?close:TK_RPAREN)) {
+        if (supplied) n.args[argc++]=supplied;
+        else if (close!=TK_SEMI && !take(close?close:TK_RPAREN)) {
             do {
                 if (argc==Args) { fail("too many arguments"); return 0; }
                 n.args[argc++]=expression(0,depth+1);
@@ -299,7 +324,9 @@ struct Parser {
                     Var p=f.params[j];
                     unsigned score=rank(p.type,a);
                     if (score==99 || (!spec && p.deduced && score>1) ||
-                        (p.ref && !p.readonly && (score || !a.lvalue || a.readonly))) {
+                        (p.rvalue && !a.moved) ||
+                        (p.ref && !p.rvalue && !p.readonly && a.moved) ||
+                        (p.ref && !p.readonly && ((score && !derives(a.type,p.type)) || !a.lvalue || a.readonly))) {
                         viable=false; break;
                     }
                     if (best!=Functions) {
@@ -317,6 +344,14 @@ struct Parser {
                 }
                 if (pass && (!worse || better)) fail("ambiguous overload");
                 if (!pass && better && !worse) best=i;
+            }
+        }
+        if (best==Functions && close && argc==1 && ok() && record(nodes[object].type)) {
+            unsigned t=nodes[object].type;
+            const Aggregate& r=records[t-Record];
+            if (nodes[n.args[0]].type==t && !r.moveCtor && !r.copyCtor && !managed(r.base)) {
+                n.op=ImplicitCopy;
+                return x;
             }
         }
         if (best==Functions) { fail("no viable overload or invalid reference binding"); return 0; }
@@ -341,7 +376,7 @@ struct Parser {
         if (numeric(t)) return 4;
         if (record(t)) {
             const Aggregate& r=records[t-Record];
-            unsigned bytes=0, align=1;
+            unsigned bytes=r.base?byteSize(r.base):0, align=r.base?recordAlignment(r.base):1;
             for (unsigned i=0;i<r.count;++i) {
                 unsigned ft=r.fields[i].type;
                 unsigned size=pointer(ft) || callback(ft) || ft==Double ? 8 : ft==Bool || ft==Char ? 1 : 4;
@@ -450,6 +485,14 @@ struct Parser {
         if (!ok()) return 0;
         bool qualified=kind()==TK_COLON && pos+1<ts.total_tokens && ts.d_kind[pos+1]==TK_COLON;
         if (qualified) { pos+=2; scope=id; id=ident(); }
+        if (qualified && word(scope,"std") && word(id,"move")) {
+            need(TK_LPAREN,"expected std::move argument");
+            unsigned a=expression(0,depth+1);
+            need(TK_RPAREN,"expected end of std::move");
+            if (!record(nodes[a].type) || !nodes[a].lvalue) fail("expected object in std::move");
+            nodes[a].moved=true;
+            return a;
+        }
         if (!qualified) for (unsigned j=nlocal;j>0;--j) if (same(id,locals[j-1].name)) {
             unsigned i=j-1;
             Var v=locals[i];
@@ -603,6 +646,12 @@ struct Parser {
         if (!ok() || depth>=MaxDepth) { fail("expression tree too deep"); return; }
         const Node& n=nodes[x];
         switch (n.op) {
+        case ImplicitCopy: emit(n.left,depth+1); ch('='); emit(n.args[0],depth+1); break;
+        case LiveIndex: live(n.value); break;
+        case BaseObject:
+            if (n.left) { emit(n.left,depth+1); text(".base"); }
+            else text("self->base");
+            break;
         case CurrentElement: tempName(n.value); ch('['); live(n.value); ch(']'); break;
         case Temporary: text("gcpp_ret"); num(n.value); break;
         case StringLiteral: name(unsigned(n.value)); break;
@@ -907,7 +956,7 @@ struct Parser {
             bool ref=!id && take(TK_AMP);
             if (!id) id=ident();
             if (ce && !ref) { constant(t,id); ch(';'); return; }
-            if (ce || (ref && !numeric(t))) { fail("unsupported reference type"); return; }
+            if (ce || (ref && !numeric(t) && !record(t))) { fail("unsupported reference type"); return; }
             typeText(t); if (ref) ch('*');
             ch('v'); num(nlocal);
             if (take(TK_LBRACK)) {
@@ -923,7 +972,7 @@ struct Parser {
                 need(TK_SEMI,"expected ';' after array"); text(";\n");
                 return;
             }
-            if (record(t)) {
+            if (record(t) && !ref) {
                 if (managed(t)) {
                     if (forInit) { fail("object requires block scope"); return; }
                     construct(t);
@@ -934,7 +983,7 @@ struct Parser {
             } else {
                 need(TK_ASSIGN,"expected initializer");
                 unsigned a=expression();
-                if (ref && !ro && (nodes[a].type!=t || !nodes[a].lvalue || nodes[a].readonly))
+                if (ref && !ro && ((nodes[a].type!=t && !derives(nodes[a].type,t)) || !nodes[a].lvalue || nodes[a].readonly || nodes[a].moved))
                     fail("invalid reference binding");
                 a=convert(t,a);
                 prepare(a,startStatement);
@@ -1065,9 +1114,14 @@ struct Parser {
         if (!ok() || depth>=MaxDepth) { fail("statement nesting limit"); return false; }
         if (take(TK_SEMI)) { ch(';'); return false; }
         if (kind()==TK_LBRACE) return body(depth);
+        if (objectVectorStatement()) return false;
         if (match("try")) return tryBlock(depth);
         if (match("throw")) { raiseException(); return true; }
-        if (take(TK_RETURN)) { returnValue(); return true; }
+        if (take(TK_RETURN)) {
+            if (funcs[nfunc].dtor && records[owner-Record].base) fail("early return from derived destructor");
+            returnValue();
+            return true;
+        }
         if (kind()==TK_IDENT && pos+1<ts.total_tokens && ts.d_kind[pos+1]==TK_ADD_ASSIGN) {
             for (unsigned i=nlocal;i>0;--i) if (same(locals[i-1].name,pos+1)) {
                 if (locals[i-1].type!=Vector+Char) break;
@@ -1145,17 +1199,19 @@ struct Parser {
                 t=stars(t,ro);
                 unsigned nameId=0;
                 if (startsCallback()) t=callbackType(t,nameId,true);
-                bool ref=!nameId && take(TK_AMP);
+                bool move=!nameId && take(TK_LAND);
+                bool ref=move || (!nameId && take(TK_AMP));
                 if (!nameId) nameId=ident();
                 if (take(TK_LBRACK)) {
                     bound(true);
                     unsigned width=take(TK_LBRACK)?bound(false):0;
                     t=ptr(t,ro,width); ro=false;
                 }
-                if (!t || record(t) || (ref && (ce || pointer(t))) || (ce && pointer(t))) {
+                if (!t || (record(t) && !ref) || (move && (!record(t) || ro)) || (ref && (ce || pointer(t))) || (ce && pointer(t))) {
                     fail("unsupported parameter type"); return;
                 }
                 Var v{nameId,t,ref,ro,0,deduced};
+                v.rvalue=move;
                 f.params[f.count++]=v;
                 bind(v);
             } while (take(TK_COMMA));
@@ -1168,6 +1224,12 @@ struct Parser {
         }
         if (mainFn && (type!=Int || f.count)) fail("expected int main()");
         f.readonly=owner && take(TK_CONST);
+        f.noThrow=match("noexcept");
+        if (ctor && f.count==1 && f.params[0].type==owner && f.params[0].ref) {
+            Aggregate& r=records[owner-Record];
+            if (f.params[0].rvalue) r.moveCtor=nfunc+1;
+            else if (f.params[0].readonly) r.copyCtor=nfunc+1;
+        }
         for (unsigned i=0;i<nfunc;++i) {
             const Function& g=funcs[i];
             if (g.ctor!=ctor || g.dtor!=dtor || !same(g.name,id)) continue;
@@ -1176,7 +1238,7 @@ struct Parser {
             bool duplicate=true;
             for (unsigned j=0;j<f.count;++j) {
                 Var a=f.params[j], b=g.params[j];
-                if (a.type!=b.type || a.ref!=b.ref || (a.ref && a.readonly!=b.readonly)) duplicate=false;
+                if (a.type!=b.type || a.ref!=b.ref || a.rvalue!=b.rvalue || (a.ref && a.readonly!=b.readonly)) duplicate=false;
             }
             if (duplicate) fail("duplicate overload");
         }
@@ -1196,7 +1258,8 @@ struct Parser {
         unsigned signatureEnd=result.size;
         if (!owner && !f.count) text("void");
         text("){\n");
-        if (ctor && take(TK_COLON)) initializers();
+        baseReady=false;
+        if (ctor) initializers(take(TK_COLON));
         need(TK_LBRACE,"expected function body");
         if (ce) {
             need(TK_RETURN,"constexpr function requires a single return");
@@ -1208,6 +1271,9 @@ struct Parser {
             if (type && !returns) fail("missing return on a control path");
         }
         cleanup(0);
+        if (dtor) destroyBase();
+        if (f.noThrow && f.escaping) fail("exception escapes noexcept function");
+        baseReady=false;
         need(TK_RBRACE,"expected end of function"); text("}\n");
         if (ok() && f.escaping) errorParameter(signatureEnd,owner || f.count);
         ++nfunc; nlocal=0; nconstant=saved;
@@ -1220,9 +1286,15 @@ struct Parser {
         owner=Record+nrecord;
         Aggregate& r=records[nrecord++];
         r.ns=ns; r.name=id;
+        if (take(TK_COLON)) {
+            if (!match("public") && isClass) { fail("expected public base"); return; }
+            r.base=lookupRecord();
+            if (!r.base || r.base==owner || kind()==TK_COMMA) { fail("expected one defined public base"); return; }
+        }
         need(TK_LBRACE,"expected '{' after aggregate name");
         if (isClass && !word(pos+1,"public")) fail("only public aggregates are supported");
         typeText(owner); text("{\n");
+        if (r.base) { typeText(r.base); text("base;\n"); }
         bool methods=false;
         while (ok() && !take(TK_RBRACE)) {
             if (match("public")) { need(TK_COLON,"expected public:"); continue; }
@@ -1256,8 +1328,13 @@ struct Parser {
                 r.fields[r.count++]={field,t,false,ro};
             }
         }
-        if (!r.count) fail("empty aggregates unsupported");
+        if (!r.count && !r.base) fail("empty aggregates unsupported");
         if (!methods) text("};\n");
+        if (ok() && r.base) inheritedSpecials(r);
+        if (ok()) {
+            vectorName(owner); text("{"); typeText(owner);
+            text("*data;unsigned n;unsigned capacity;};\n");
+        }
         need(TK_SEMI,"expected ';' after aggregate");
         owner=0;
     }

@@ -1,13 +1,5 @@
-function(run expected)
-  execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE output
-                  ERROR_VARIABLE error TIMEOUT 90)
-  if(NOT "${rc}" STREQUAL "${expected}")
-    message(FATAL_ERROR "${ARGN} returned ${rc}\n${output}\n${error}")
-  endif()
-  set(log "${output}${error}" PARENT_SCOPE)
-endfunction()
+include("${CMAKE_CURRENT_LIST_DIR}/cpp_test_common.cmake")
 
-set(src "${CMAKE_CURRENT_LIST_DIR}")
 run(0 "${compiler}" -c "${src}/cpp_subset.cpp" -o subset.obj)
 run(0 dumpbin /symbols subset.obj)
 foreach(symbol IN ITEMS gcpp_N4calcF4pick_i gcpp_N4calcF4pick_j gcpp_N4calcF5twice_Tii
@@ -215,3 +207,19 @@ reject("void f(){throw std::runtime_error(5);}" "invalid implicit conversion")
 reject("void f(){std::vector<int> v;std::unique(v.cbegin(),v.cend());}" "mutable range")
 reject("int pred(int x){return x;} void f(int* p){std::all_of(p,p,pred);}" "invalid implicit conversion")
 reject("void f(){const std::vector<int> v={1};v.erase(v.begin());}" "cannot mutate const")
+
+run(0 "${compiler}" --cxx-backend=gpu -c "${src}/cpp_classes.cpp" -o classes.obj)
+run(0 cl /nologo /MTd /EHsc /W4 /WX /std:c++17 /O2 /c
+    /Dinheritance=ref_inheritance /Dtransfer=ref_transfer /Dobjects=ref_objects
+    /Drollback=ref_rollback /Dexceptional=ref_exceptional /Dvectors=ref_vectors
+    /Foref_classes.obj "${src}/cpp_classes.cpp")
+run(0 cl /nologo /MTd /W4 /WX /std:c++17 /O2 "${src}/cpp_classes_host.cpp" ref_classes.obj classes.obj)
+run(0 ./cpp_classes_host.exe)
+message(STATUS "${log}")
+
+reject("struct A{int x;}; struct B:public A, public A{int y;};" "one defined public base")
+reject("struct A{int x;}; struct B:public A{int y;}; void f(const B* p){A* a=p;}" "invalid implicit conversion")
+reject("struct X{int v; X(int x):v(x){} X(X&& x):v(x.v){}}; void f(){X a(1); X b=a;}" "no viable overload")
+reject("struct X{int v; X(int x):v(x){}}; void f(){const std::vector<X> v; v.emplace_back(1);}" "cannot mutate const")
+reject("struct X{int v; X(int x):v(x){}}; void f(){std::vector<X> v; v.push_back(1);}" "matching vector element")
+reject("struct X{int v;}; void f(){std::vector<X> v; v.insert(v.begin(),2);}" "unsupported container member")

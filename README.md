@@ -83,7 +83,41 @@ For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](
 
 ---
 
-## Experimental C++ subset
+## C++ compilation modes
+
+Choose the backend explicitly when a program depends on vendor headers or a
+native C++ ABI. The default GPU path and the optional host path both accept
+one C++ source. Failure in one path never starts the other.
+
+| Option | Translation | Typical use |
+| --- | --- | --- |
+| `--cxx-backend=gpu` (default) | GPU C++ subset and Arch D | GPU compilation, C linkage interop |
+| `--cxx-backend=host` | MSVC `cl.exe` on Windows or `c++` on Linux | Full installed STL, virtual and multiple inheritance, native C++ exceptions and templates |
+
+For the host backend, use an x64 MSVC developer shell on Windows or make
+`c++` available on PATH on Linux. Headers come from the host toolchain and
+your include paths. There is no header allowlist or GPU header substitution.
+The selected compiler and its library version determine language and header
+availability. This mode uses the CPU for the entire translation unit and
+does not initialize CUDA. It defaults to C++20 and accepts `-std=c++17`,
+`-std=c++20` and `-std=c++23` (MSVC `/std:c++latest` for C++23).
+MSVC uses `/EHsc /MT /O2`. Match the runtime library when linking other
+objects. Use `-I`, `-D`, `-include`, `-c`, `-o` and direct object/library
+inputs. This mode does not pass arbitrary compiler switches through.
+It stages outputs beside the destination and publishes them on success.
+
+```powershell
+.\build-win\gpucc.exe --cxx-backend=host -std=c++20 tests\cpp_vendor.cpp -o build-win\vendor.exe
+.\build-win\vendor.exe
+$LASTEXITCODE  # 42
+.\build-win\gpucc.exe --cxx-backend=host -std=c++23 -c tests\cpp_headers.cpp -o build-win\headers.obj
+```
+
+The [native example](tests/cpp_vendor.cpp) uses a virtual diamond hierarchy,
+RTTI, ranges, smart pointers and a vector of owning objects. The
+[header smoke test](tests/cpp_headers.cpp) includes 103 standard headers.
+
+### Experimental GPU C++ subset
 
 Use a single `.cpp`, `.cc` or `.cxx` source with Arch D. The normal GPU
 preprocessor and lexer run first. A bounded, single-thread GPU pass resolves
@@ -153,7 +187,7 @@ int main() {
 - `main` and `extern "C"` keep their link names. Other functions use private
   `gcpp_` spelling for namespace, owner, name, specialization and parameter
   types. Use C linkage for MSVC interop. Native C++ ABI compatibility,
-  inheritance, native exception interoperability,
+  multiple or virtual inheritance, native exception interoperability,
   `long double` and general C++ syntax are outside this subset.
 
 #### Heap allocation and standard library subset
@@ -182,7 +216,7 @@ not parse a vendor STL or export its container ABI. See the
   at the first NUL. Character literals are limited to ASCII.
 - Use range-based loops over named local containers or one-dimensional
   arrays. Vector and string storage is released on scope exit, including
-  early returns and loop jumps. Container copying and nesting are unsupported.
+  early returns and loop jumps. Nested containers and copying numeric containers or strings are unsupported.
 - Use matching numeric pointer ranges with `std::sort` (optional binary
   bool comparator), `reverse`, `copy`, unary `transform`, `find`, `fill`,
   `iota` and `accumulate`. Search operations include `count`, `min_element`,
@@ -210,18 +244,36 @@ One-dimensional local arrays and `std::array<T, N>` can contain these
 objects. Supply a constant extent and either a default constructor or
 braced constructor arguments for each element. Use subscripts, references
 in range loops, or the fixed container's front/back and pointer iterators.
-Object arrays do not support `fill` or `at`. Use `new T(args)` or
+Object arrays support `at` but not `fill`. Use `new T(args)` or
 `new T[n]` with a default constructor for dynamic arrays. Keep the new
 expression as a complete initializer, assignment RHS or return expression.
 Use matching `delete` or `delete[]`. On construction failure the compiler
 destroys the completed prefix in reverse order and releases dynamic storage.
-Nested nontrivial members, object vectors, user-defined copy constructors
-and multidimensional nontrivial arrays remain outside the subset.
+The GPU path supports single public base chains declared before use.
+Base subobjects are initialized first and destroyed last, including when
+a derived constructor throws. A derived object can bind to a public base
+reference or pointer. Use inline `T(const T&)` and `T(T&&) noexcept` for
+copy and move construction. A named rvalue reference is an lvalue inside
+its function. Use `std::move(x)` to select the move overload.
+
+Local `std::vector<T>` also accepts records. Use default, size, copy or move
+construction, `reserve`, `resize`, `push_back`, `emplace_back`, `pop_back` and
+`clear`. Use these modifiers as standalone statements. Element access,
+size, capacity, pointer iterators and reference loops are supported. During
+growth, new elements are constructed before transferring the old range.
+Relocation prefers a declared nonthrowing move or uses an available copy.
+When a copy fails, completed elements in the new allocation are destroyed
+and the old vector is preserved. A throwing move without a copy can leave
+earlier elements moved from. See [GPU class tests](tests/cpp_classes.cpp).
+
+Use the host backend for general access control, virtual dispatch, nested
+nontrivial members, copy/move assignment operators, allocator customization,
+multidimensional nontrivial arrays or other vendor STL operations.
 
 Use `try`, `throw value;`, typed `catch`, `catch (...)` and `throw;`.
 Numeric exceptions match by value or const reference. Public records support
-exact-type handlers by value or reference, with memberwise copying for
-named objects. Prefer throwing a directly constructed exception and catching
+handlers by value or reference, including public base references.
+Named objects use the applicable copy or move constructor when declared. Prefer throwing a directly constructed exception and catching
 by reference. Rethrowing preserves the exception object and its mutations.
 
 The built-in `<exception>` and `<stdexcept>` subset accepts direct throws
@@ -229,7 +281,7 @@ of `std::exception`, `runtime_error`, `logic_error`, `invalid_argument`,
 `out_of_range`, `domain_error`, `length_error`, `range_error`,
 `overflow_error` and `underflow_error`. Message constructors copy a
 narrow C string. Catch the matching type or its standard base by const
-reference and use `what()`. No general class inheritance is implemented.
+reference and use `what()`.
 A direct `at()` used as a statement, initializer, assignment operand or
 return value raises `std::out_of_range` on a bad index. For nested expressions
 and loop headers, move the access into a local initializer first. The inline
