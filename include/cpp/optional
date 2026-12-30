@@ -1,0 +1,16 @@
+#ifndef GPUCC_CPP_OPTIONAL
+#define GPUCC_CPP_OPTIONAL
+namespace std {
+template<class T> class optional {
+public:
+    T stored;
+    bool engaged;
+    optional():stored(),engaged(false) {}
+    optional(T x):stored(x),engaged(true) {}
+    bool has_value() const { return engaged; }
+    T value_or(T fallback) const { return engaged ? stored : fallback; }
+    void reset() { engaged=false; }
+    void emplace(T x) { stored=x; engaged=true; }
+};
+}
+#endif

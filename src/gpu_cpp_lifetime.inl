@@ -31,12 +31,14 @@
             }
         } while (take(TK_COMMA));
         if (ok() && r.bases) startBases(calls,mask);
+        activate();
         // C++ initializes members in declaration order.
         for (unsigned i=0;i<r.count;++i) if (values[i]) {
             text("self->f"); num(i); ch('='); emit(values[i]); text(";\n");
         }
     }
     __device__ void construct(unsigned t) {
+        if (records[t-Record].abstractType) { fail("abstract class construction"); return; }
         const Aggregate& r=records[t-Record];
         if (!r.constructed) {
             take(TK_ASSIGN);
@@ -125,7 +127,7 @@
             if (!prepare(x,result.size)) { emit(x); text(";\n"); }
             --nlocal;
         } else if (source) {
-            if (r.bases) { fail("expected explicit derived copy or move constructor"); return; }
+            if (r.bases || r.poly) { fail("expected explicit derived copy or move constructor"); return; }
             if (!nodes[source].lvalue) { fail("expected named exception object"); return; }
             // A subscript such as items[i++] must be evaluated just once.
             typeText(t); text("*gcpp_source"); num(obj); text("=&("); emit(source); text(");\n");
@@ -218,7 +220,7 @@
                     if (copy.escaping) { fail("throwing exception parameter copy unsupported"); return; }
                     symbol(copy); text("(&"); localName(nlocal);
                     text(r.virtuals?",1,gcpp_caught":",gcpp_caught"); num(id); text(");\n");
-                } else if (r.moveCtor || r.bases) fail("expected copyable exception parameter");
+                } else if (r.moveCtor || r.bases || r.poly) fail("expected copyable exception parameter");
                 else for (unsigned j=0;j<r.count;++j) {
                     localName(nlocal); text(".f"); num(j); text("=gcpp_caught"); num(id);
                     text("->f"); num(j); text(";\n");

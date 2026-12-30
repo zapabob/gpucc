@@ -23,6 +23,7 @@
             if (!p || p>=owner || count==Bases) { fail("expected defined public base within limit"); return; }
             for (unsigned j=0;j<count;++j) if (p==direct[j]) { fail("duplicate direct base"); return; }
             const Aggregate& b=records[p-Record];
+            if (b.sealed) { fail("cannot derive from final class"); return; }
             for (unsigned j=0;j<b.virtuals;++j) virtualSlot(r,b.parent[j]);
             if (v) { virtualSlot(r,p); mask|=1u<<count; }
             direct[count++]=p;
@@ -61,8 +62,10 @@
     }
     __device__ void upName(unsigned t,unsigned p) { text("gcpp_up"); num(t); ch('_'); num(p); }
     __device__ void finishLayout(Aggregate& r) {
+        bool empty=!r.poly && !r.bases && !r.count;
+        if (empty) text("char gcpp_empty;\n");
         text("};\n");
-        unsigned size=0, align=1;
+        unsigned size=r.poly?16:empty?1:0, align=r.poly?8:1;
         for (unsigned i=0;i<r.bases+r.count;++i) {
             unsigned t=i<r.bases?r.parent[i]:r.fields[i-r.bases].type;
             unsigned bytes=byteSize(t), a=record(t)?records[t-Record].alignment:bytes;
@@ -178,7 +181,7 @@
         symbol(f); text("_part(self,1);}\n");
     }
     __device__ void inheritedSpecials(Aggregate& r) {
-        bool ctor=r.virtuals!=0, dtor=false;
+        bool ctor=r.poly || r.virtuals!=0, dtor=false;
         for (unsigned i=0;i<r.bases;++i) {
             const Aggregate& b=records[r.parent[i]-Record];
             ctor|=b.constructed; dtor|=b.destructor!=0;
@@ -191,10 +194,11 @@
             text("void "); specialSignature(f);
             unsigned at=result.size;
             text("){\n");
-            if (d) { r.destructor=nfunc+1; destroyBase(); }
+            if (d) { r.destructor=nfunc+1; activate(); destroyBase(); }
             else {
                 r.constructed=true;
                 startBases(nullptr,0);
+                activate();
                 baseReady=0;
             }
             text("}\n");

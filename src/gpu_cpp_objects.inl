@@ -7,6 +7,7 @@
     }
     __device__ unsigned elementCtor(unsigned t,unsigned id,unsigned close) {
         const Aggregate& r=records[t-Record];
+        if (r.abstractType) { fail("abstract class construction"); return 0; }
         if (!r.constructed) {
             if (close!=TK_SEMI) need(close,"expected empty object initializer");
             return 0;
@@ -75,6 +76,11 @@
         n.op=Temporary; n.value=id;
     }
     __device__ void deleteObjects(unsigned x,unsigned t,bool array) {
+        if (!array && records[t-Record].virtualDelete) {
+            records[t-Record].deleteUsed=true;
+            text("gcpp_delete"); num(t); ch('('); emit(x); text(");\n");
+            return;
+        }
         unsigned id=++serial;
         text("{"); typeText(t); ch('*'); tempName(id); ch('='); emit(x);
         text(";if("); tempName(id); text("){unsigned "); live(id); ch('=');

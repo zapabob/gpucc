@@ -224,9 +224,13 @@ reject("struct X{int v; X(int x):v(x){}}; void f(){const std::vector<X> v; v.emp
 reject("struct X{int v; X(int x):v(x){}}; void f(){std::vector<X> v; v.push_back(1);}" "matching vector element")
 reject("struct X{int v;}; void f(){std::vector<X> v; v.insert(v.begin(),2);}" "unsupported container member")
 
-foreach(case IN ITEMS diamond ranges)
+foreach(case IN ITEMS diamond ranges dispatch templates)
   if(case STREQUAL "diamond")
     set(rename /Dgenerated=ref_generated /Ddiamond=ref_diamond /Dsecondary=ref_secondary)
+  elseif(case STREQUAL "dispatch")
+    set(rename /Ddispatch=ref_dispatch)
+  elseif(case STREQUAL "templates")
+    set(rename /Dtemplates=ref_templates)
   else()
     set(rename /Dbits=ref_bits /Dranges=ref_ranges)
   endif()
@@ -245,3 +249,10 @@ reject("#include <iterator>\nvoid f(int* p){std::advance(p+1,2);}" "no viable ov
 
 reject("int f(){constexpr unsigned x=1u<<32; return x;}" "invalid constexpr shift count")
 reject("int f(float a){return a & 3;}" "integral bitwise operands")
+
+reject("struct A{virtual int f() const=0;}; void g(){A a;}" "abstract class construction")
+reject("struct A{virtual int f() const=0;}; struct B:A{int f() override{return 1;}};" "no matching virtual")
+reject("struct A final {}; struct B:A{};" "cannot derive from final")
+reject("struct A{virtual int f(){return 1;}}; struct B:virtual A{int f(){return 2;}}; struct C:virtual A{int f(){return 3;}}; struct D:B,C{};" "no unique final overrider")
+reject("template<class T,class T> T f(T x){return x;}" "duplicate template parameter")
+reject("template<class T> struct X{T t;}; void f(){X<int,double> x;}" "class template arity mismatch")

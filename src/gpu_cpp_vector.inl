@@ -38,7 +38,7 @@
             if (!prepare(x,result.size)) { emit(x); text(";\n"); }
         } else {
             // The subset has only scalar fields. Reject slicing stateful bases.
-            if (r.bases) { fail("expected derived copy or move constructor"); return; }
+            if (r.bases || r.poly) { fail("expected derived copy or move constructor"); return; }
             tempName(id); ch('['); live(id); text("]="); data(i); ch('['); live(id); text("];\n");
         }
         text("++"); live(id); text(";\n");
