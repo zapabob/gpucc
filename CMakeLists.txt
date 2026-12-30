@@ -38,7 +38,7 @@ if(BUILD_TESTING)
     add_executable(${host} EXCLUDE_FROM_ALL "${host}.cpp")
     target_compile_features(${host} PRIVATE cxx_std_17)
     target_link_libraries(${host} PRIVATE CUDA::cuda_driver)
-    target_include_directories(${host} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_include_directories(${host} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" tests)
     target_compile_definitions(${host} PRIVATE GPUCC_HEADER="${host}.hpp")
     add_test(NAME ${host}_emit COMMAND gpucc --emit-host -arch=sm_${sm}
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_kernels.cu" -o "${host}.hpp")

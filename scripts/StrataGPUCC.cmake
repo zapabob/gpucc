@@ -1,6 +1,49 @@
 # Opt-in via CMAKE_PROJECT_strata_INCLUDE or CMAKE_PROJECT_strata_hy4_INCLUDE.
 # Retain Strata's existing library target, link interface and host toolchain.
 include_guard(GLOBAL)
+# Called only from the deferred hook, after Strata defines its kernel library.
+function(gpucc_strata_modules group)
+  get_target_property(sources strata_kernels SOURCES)
+  foreach(kernel IN LISTS ARGN)
+    set(src "src/kernels/cuda/${kernel}.cu")
+    if(NOT src IN_LIST sources OR NOT EXISTS "${engine}/${src}")
+      message(FATAL_ERROR "Expected ${src} in strata_kernels")
+    endif()
+    list(REMOVE_ITEM sources "${src}")
+  endforeach()
+  if(group STREQUAL "s2")
+    add_executable(gpucc_strata_s2_driver EXCLUDE_FROM_ALL
+      "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/strata_s2_driver.cpp")
+    target_link_libraries(gpucc_strata_s2_driver PRIVATE CUDA::cuda_driver)
+    add_custom_target(gpucc_strata_s2_check)
+  endif()
+  set(all_modules)
+  foreach(sm IN ITEMS 86 120)
+    set(modules)
+    foreach(kernel IN LISTS ARGN)
+      list(APPEND modules "${CMAKE_CURRENT_BINARY_DIR}/gpucc-sm${sm}/${kernel}.ptx")
+    endforeach()
+    list(APPEND all_modules ${modules})
+    if(group STREQUAL "s2")
+      add_custom_target(gpucc_strata_s2_sm${sm}
+        COMMAND "$<TARGET_FILE:gpucc_strata_s2_driver>" ${modules} "${sm}"
+        DEPENDS gpucc_strata_s2_driver ${modules} JOB_POOL gpucc_strata VERBATIM)
+      add_dependencies(gpucc_strata_s2_check gpucc_strata_s2_sm${sm})
+    endif()
+  endforeach()
+  set(embed "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedPTX.cmake")
+  set(header "gpucc_${group}_modules.hpp")
+  add_custom_command(OUTPUT "${header}"
+    COMMAND "${CMAKE_COMMAND}" "-Dgroup=${group}" -P "${embed}" DEPENDS "${embed}" ${all_modules} VERBATIM)
+  add_library(gpucc_${group} OBJECT "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/strata_${group}.cpp" "${header}")
+  target_compile_features(gpucc_${group} PRIVATE cxx_std_17)
+  target_include_directories(gpucc_${group} PRIVATE "${engine}/include" "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(gpucc_${group} PRIVATE CUDA::cuda_driver CUDA::cudart)
+  set_property(TARGET strata_kernels PROPERTY SOURCES "${sources}")
+  target_sources(strata_kernels PRIVATE "$<TARGET_OBJECTS:gpucc_${group}>")
+  message(STATUS "gpucc: compiling Strata CUDA kernels ${ARGN} to PTX")
+endfunction()
+
 function(gpucc_strata_zstd)
   if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
      NOT CMAKE_GENERATOR STREQUAL "Ninja" OR NOT CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -47,18 +90,20 @@ function(gpucc_strata_zstd)
     list(REMOVE_ITEM expected "${rel}")
     get_filename_component(name "${src}" NAME_WE)
     set(obj "${CMAKE_CURRENT_BINARY_DIR}/gpucc-zstd/${name}.obj")
-    add_custom_command(OUTPUT "${obj}"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/gpucc-zstd"
-      COMMAND "${CMAKE_COMMAND}" -E env "GPUCC_INCLUDE_DIR=${inc}"
-        "${GPUCC_EXECUTABLE}" --target=win64 -DNDEBUG -DZSTD_DISABLE_ASM=1
-        "-I${zstd}" "-I${zstd}/common" "-I${zstd}/decompress" -c "${src}" -o "${obj}"
-      DEPENDS "${GPUCC_EXECUTABLE}" "${src}" ${headers}
-      COMMENT "gpucc Win64: ${rel}" JOB_POOL gpucc_strata VERBATIM)
     list(APPEND objects "${obj}")
   endforeach()
   if(expected)
     message(FATAL_ERROR "Missing decoder sources: ${expected}")
   endif()
+  # Submit a whole set to one GPU frontend. A job pool still serializes
+  # separate processes so concurrent builds do not oversubscribe VRAM.
+  add_custom_command(OUTPUT ${objects}
+    COMMAND "${CMAKE_COMMAND}" -E env "GPUCC_INCLUDE_DIR=${inc}"
+      "${GPUCC_EXECUTABLE}" --target=win64 -DNDEBUG -DZSTD_DISABLE_ASM=1
+      "-I${zstd}" "-I${zstd}/common" "-I${zstd}/decompress" -c ${files}
+      --outdir "${CMAKE_CURRENT_BINARY_DIR}/gpucc-zstd"
+    DEPENDS "${GPUCC_EXECUTABLE}" ${files} ${headers}
+    COMMENT "gpucc Win64: bundled decoder batch" JOB_POOL gpucc_strata VERBATIM)
   set_property(GLOBAL APPEND PROPERTY JOB_POOLS gpucc_strata=1)
   set_source_files_properties(${objects} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
   set_target_properties(strata_zstd_dec PROPERTIES LINKER_LANGUAGE C SOURCES "${objects}")
@@ -74,6 +119,55 @@ function(gpucc_strata_zstd)
       COMMAND "$<TARGET_FILE:gpucc_strata_reader_check>"
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gpucc-zstd"
       DEPENDS gpucc_strata_reader_check VERBATIM)
+  endif()
+  if(GPUCC_STRATA_S2 OR GPUCC_STRATA_NORM)
+    if(NOT TARGET strata_kernels OR NOT TARGET CUDA::cuda_driver OR NOT TARGET CUDA::cudart)
+      message(FATAL_ERROR "GPU kernels require the unified CUDA engine")
+    endif()
+    file(GLOB_RECURSE engine_headers CONFIGURE_DEPENDS "${engine}/include/*.hpp" "${engine}/include/*.h")
+    set(device_kernels)
+    if(GPUCC_STRATA_S2)
+      list(APPEND device_kernels dequant_s2 s2_gemv)
+    endif()
+    if(GPUCC_STRATA_NORM)
+      list(APPEND device_kernels native_gr_norm)
+    endif()
+    foreach(sm IN ITEMS 86 120)
+      set(inputs)
+      set(outputs)
+      set(dir "${CMAKE_CURRENT_BINARY_DIR}/gpucc-sm${sm}")
+      foreach(kernel IN LISTS device_kernels)
+        list(APPEND inputs "${engine}/src/kernels/cuda/${kernel}.cu")
+        list(APPEND outputs "${dir}/${kernel}.ptx")
+      endforeach()
+      add_custom_command(OUTPUT ${outputs}
+        COMMAND "${CMAKE_COMMAND}" -E env "GPUCC_INCLUDE_DIR=${inc}"
+          "${GPUCC_EXECUTABLE}" --device-only "-arch=sm_${sm}" "-I${engine}/include" ${inputs} --outdir "${dir}"
+        DEPENDS "${GPUCC_EXECUTABLE}" ${inputs} ${engine_headers} ${headers}
+        COMMENT "gpucc PTX: SM ${sm} kernel batch" JOB_POOL gpucc_strata VERBATIM)
+    endforeach()
+    target_link_libraries(strata_kernels PRIVATE CUDA::cuda_driver)
+    if(GPUCC_STRATA_S2)
+      gpucc_strata_modules(s2 dequant_s2 s2_gemv)
+      foreach(kernel IN ITEMS dequant_s2 s2_gemv)
+        add_executable(gpucc_${kernel}_parity EXCLUDE_FROM_ALL "${engine}/src/kernels/${kernel}_parity.cpp")
+        target_include_directories(gpucc_${kernel}_parity PRIVATE "${engine}/include")
+        target_link_libraries(gpucc_${kernel}_parity PRIVATE gpucc_s2 CUDA::cuda_driver CUDA::cudart)
+      endforeach()
+      add_custom_target(gpucc_strata_s2_parity
+        COMMAND gpucc_dequant_s2_parity --selftest
+        COMMAND gpucc_s2_gemv_parity --selftest
+        DEPENDS gpucc_dequant_s2_parity gpucc_s2_gemv_parity VERBATIM)
+    endif()
+    if(GPUCC_STRATA_NORM)
+      gpucc_strata_modules(norm native_gr_norm)
+      add_executable(gpucc_strata_norm_driver EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/strata_norm_driver.cpp")
+      target_include_directories(gpucc_strata_norm_driver PRIVATE "${engine}/include")
+      target_link_libraries(gpucc_strata_norm_driver PRIVATE gpucc_norm CUDA::cuda_driver CUDA::cudart)
+      add_custom_target(gpucc_strata_norm_check COMMAND gpucc_strata_norm_driver
+        DEPENDS gpucc_strata_norm_driver VERBATIM)
+    endif()
   endif()
   message(STATUS "gpucc: building Strata's bundled Zstd decoder on the GPU")
 endfunction()

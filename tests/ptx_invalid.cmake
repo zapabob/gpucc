@@ -65,3 +65,76 @@ reject("${invalid}" "expected dim3 component" --emit-host)
 
 file(WRITE "${input}" "__global__ void bad(int* p){p[0]=__shfl_xor_sync(1u,1,1,3);}")
 reject("${input}" "invalid shuffle width")
+
+reject(ptx_kernels.cu "conflicts" --device-only --emit-host)
+file(WRITE "${input}" "__global__ void k(const uint8_t* p){uint8_t* q=p+1;q[0]=1;}")
+reject("${input}" "incompatible global pointer alias" --device-only)
+file(WRITE "${input}" "void h(){constexpr int N=2;} __global__ void k(int* p){p[0]=N;}")
+reject("${input}" "unknown variable" --device-only)
+file(WRITE "${input}" "namespace other {constexpr int N=2;} __global__ void k(int* p){p[0]=N;}")
+reject("${input}" "unknown variable" --device-only)
+file(WRITE "${input}" "namespace a {__global__ void k(){}} namespace b {__global__ void k(){}}")
+reject("${input}" "duplicate function" --device-only)
+file(WRITE "${input}" [=[
+namespace example {
+constexpr int Width=8;
+__global__ void expand(const uint16_t* data, float* out, long long count) {
+  const long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
+  if (i>=count) return;
+  const uint16_t* p=data+i*Width;
+  float sum=0.0f;
+  for (long long j=0;j<Width;++j) {
+    sum+=__half2float(__ushort_as_half(p[j]))*(float)((j>>1)&3);
+  }
+  out[i]=sum;
+}
+void host() { launch_from_host(); }
+}
+]=])
+execute_process(COMMAND "${compiler}" --device-only "${input}" -o "${ptx}" RESULT_VARIABLE rc TIMEOUT 60)
+file(READ "${ptx}" result)
+if(NOT rc EQUAL 0 OR NOT result MATCHES "ld.global.u16" OR NOT result MATCHES "cvt.f32.f16"
+   OR NOT result MATCHES "mul.lo.s64" OR result MATCHES "launch_from_host")
+  message(FATAL_ERROR "device extraction failed")
+endif()
+
+set(templ [=[
+template<int N> __global__ void reduce(const float* x,float* y) {
+  const std::size_t row=std::size_t(blockIdx.x)*N;
+  const float* saved=x;
+  x+=row;
+  float a=saved[0];
+  for(int i=N;i>0;i>>=1) a+=x[i-1];
+  y[blockIdx.x]=rsqrtf(a);
+}
+]=])
+file(WRITE "${input}" "${templ}")
+reject("${input}" "requires a literal launch" --device-only)
+file(WRITE "${input}" "${templ} void host(){reduce<n><<<1,1>>>(x,y);}")
+reject("${input}" "expected literal int" --device-only)
+file(WRITE "${input}" "${templ} void host(){reduce<4><<<1,1>>>(x,y);reduce<8><<<1,1>>>(x,y);reduce<4><<<2,1>>>(x,y);}")
+execute_process(COMMAND "${compiler}" --device-only "${input}" -o "${ptx}" RESULT_VARIABLE rc TIMEOUT 60)
+file(READ "${ptx}" result)
+string(REGEX MATCHALL "[.]entry reduce[$][0-9]+" entries "${result}")
+if(NOT rc EQUAL 0 OR NOT entries STREQUAL ".entry reduce$4;.entry reduce$8" OR NOT result MATCHES "rsqrt.approx.f32")
+  message(FATAL_ERROR "unexpected specializations ${entries}")
+endif()
+
+# Identical entry names in different translation units must not collide.
+set(batch)
+foreach(n IN ITEMS 11 22 33)
+  set(unit "${CMAKE_CURRENT_BINARY_DIR}/device_${n}.cu")
+  file(WRITE "${unit}" "constexpr int V=${n}; __global__ void k(int* p){p[0]=V;}")
+  list(APPEND batch "${unit}")
+endforeach()
+execute_process(COMMAND "${compiler}" --device-only --outdir device_batch --batch-size 2 ${batch}
+                RESULT_VARIABLE rc TIMEOUT 60)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "PTX batch failed")
+endif()
+foreach(n IN ITEMS 11 22 33)
+  file(READ "device_batch/device_${n}.ptx" result)
+  if(NOT result MATCHES "[.]entry k" OR NOT result MATCHES ", ${n};")
+    message(FATAL_ERROR "Incorrect PTX module for ${n}")
+  endif()
+endforeach()

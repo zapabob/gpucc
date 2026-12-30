@@ -26,6 +26,16 @@ int block(int x) { return x / Width; }
 template<bool Shift>
 int adjust(int x) { return Shift ? x+1 : x; }
 
+template<typename T, int N>
+T times(T x) { return x*N; }
+template<class T, bool Plus>
+T step(T x) { return Plus ? x+1 : x-1; }
+template<class T, int Offset>
+struct OffsetValue {
+    T value;
+    T get() const { return value+Offset; }
+};
+
 extern "C" int templates(int n) {
     std::unique_ptr<int> p(new int(n));
     std::unique_ptr<int> q(std::move(p));
@@ -37,6 +47,11 @@ extern "C" int templates(int n) {
     q.reset();
     if (block<32>(n)!=n/32 || block<8>(n)!=n/8 || block<32>(n)!=n/32) return -12;
     if (adjust<true>(n)!=n+1 || adjust<false>(n)!=n) return -13;
+    if (times<int,3>(n)!=3*n || times<double,3>(0.5)!=1.5 || times<int,2>(n)!=n*2) return -14;
+    if (step<int,true>(n)!=n+1 || step<int,false>(n)!=n-1) return -15;
+    OffsetValue<int,5> a{n};
+    OffsetValue<int,0> b{n};
+    if (a.get()!=n+5 || b.get()!=n) return -16;
     Number num{n};
     Reader<Number,double> reader(&num);
     if (reader.read()!=n) return -3;

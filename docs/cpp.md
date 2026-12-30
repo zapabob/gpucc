@@ -34,9 +34,18 @@ RTTI, ranges, smart pointers and a vector of owning objects. The
 
 ### Experimental GPU C++ subset
 
-Use a single `.cpp`, `.cc` or `.cxx` source with Arch D. The normal GPU
-preprocessor and lexer run first. A bounded, single-thread GPU pass resolves
-names and types and lowers definitions into the C subset in device memory.
+Use `.cpp`, `.cc` or `.cxx` sources with Arch D. Pass `-c --outdir <dir>`
+to compile multiple sources in parallel. Each wave accepts up to 32 inputs.
+After preprocessing and lexing, GPU warps index candidate template IDs.
+Each translation unit in a batch has a separate GPU parser. For a single
+flat source with at least 64 tokens, the index also marks outer closing
+braces. When the input consists of independent free functions, up to 256
+GPU blocks parse and lower them in parallel. The compiler verifies that
+names are distinct and no shared helpers are needed. If the split cannot
+be validated, the GPU reprocesses the whole source in declaration order.
+This can cost extra time on dependent calls. `GPUCC_TRACE=1` reports the
+number of parser blocks used for the accepted output. Parallel copies
+assemble the lowered C buffers in device memory.
 The GPU re-lexes that buffer and runs the existing structural index, IR and
 native object backend. No host C++ compiler is invoked to translate the input.
 
@@ -138,7 +147,11 @@ scan. Function templates specialize over the four numeric types above.
 Alternatively use one `int` or `bool` non-type parameter, for example
 `template<int N> int tile(int x) { return x/N; }` called as `tile<32>(x)`.
 Use a nonnegative integer literal below 2^29 or a boolean literal.
-Expressions, defaults and mixed type/value lists are unsupported.
+Functions and classes also accept a type followed by an explicit `int`
+or `bool`, for example `template<class T, int N> T scale(T x) { return x*N; }`
+and `scale<float,4>(x)`. The mixed form reserves eight bits for the type,
+so its integer must be in [0, 2097151]. Expressions and defaults remain
+unsupported.
 
 The bundled `<functional>` defines `plus`, `minus`, `multiplies`, `less`,
 `greater` and `equal_to` for named scalar functors. `<optional>` supports

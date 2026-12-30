@@ -1,5 +1,15 @@
 // Discover concrete type-ids in the token stream before emitting any callers.
 // Keep specializations in source order so their layouts precede every use.
+    __device__ unsigned nextTemplateId(unsigned start) const {
+        if (start>=ts.total_tokens) return ts.total_tokens;
+        unsigned wordIndex=start>>5;
+        unsigned bits=templateIds[wordIndex] & (~0u<<(start&31));
+        while (!bits && ++wordIndex<((ts.total_tokens+31)>>5)) bits=templateIds[wordIndex];
+        if (!bits) return ts.total_tokens;
+        unsigned i=(wordIndex<<5)+unsigned(__ffs(bits)-1);
+        return i<ts.total_tokens?i:ts.total_tokens;
+    }
+
     __device__ unsigned argumentType() {
         unsigned t=scalar();
         if (t) return t;
@@ -11,7 +21,7 @@
         }
         return 0;
     }
-    __device__ void classInstances(bool cls,unsigned start) {
+    __device__ void classInstances(bool cls,unsigned start,unsigned key=0,bool boolean=false) {
         unsigned id=ident(), body=pos;
         while (ok() && kind()!=TK_LBRACE && kind()!=TK_EOF && kind()!=TK_SEMI) ++pos;
         need(TK_LBRACE,"expected class template body");
@@ -24,24 +34,51 @@
         if (depth || pos==body) { fail("unterminated class template"); return; }
         need(TK_SEMI,"expected ';' after class template");
         unsigned end=pos, initial=nrecord;
-        for (unsigned i=end;i+3<ts.total_tokens && ok();++i) {
-            if (ts.d_kind[i+1]!=TK_LT || !same(i+1,id)) continue;
+        for (unsigned i=nextTemplateId(end);i+3<ts.total_tokens && ok();i=nextTemplateId(i+1)) {
+            if (!same(i+1,id)) continue;
             pos=i+2;
             specialization=0;
             unsigned a=argumentType(), b=0;
             if (!a) continue;
-            if (take(TK_COMMA)) { b=argumentType(); if (!b) continue; }
+            if (key) {
+                need(TK_COMMA,"expected integral template argument");
+                specialization=mixedArgument(a,literalArgument());
+                if (boolean!=bool(specialization&BoolArg)) { fail("template argument kind mismatch"); return; }
+            } else {
+                if (take(TK_COMMA)) { b=argumentType(); if (!b) continue; }
+                if (bool(paramSecond)!=bool(b)) { fail("class template arity mismatch"); return; }
+                specialization=a|(b<<8);
+            }
             if (kind()!=TK_GT) continue;
-            if (bool(paramSecond)!=bool(b)) { fail("class template arity mismatch"); return; }
-            specialization=a|(b<<8);
             bool seen=false;
             for (unsigned j=initial;j<nrecord;++j) if (records[j].arguments==specialization) seen=true;
-            if (!seen) { pos=start; aggregate(cls); }
+            if (!seen) {
+                if (key && !bindValue(key,specialization)) return;
+                pos=start;
+                aggregate(cls);
+                if (key) --nconstant;
+            }
         }
         pos=end;
     }
     // Reserve the upper bits outside the two packed type IDs.
-    enum : unsigned { IntArg=1u<<30, BoolArg=1u<<29, ValueMask=BoolArg-1 };
+    enum : unsigned { MixedArg=1u<<31, IntArg=1u<<30, BoolArg=1u<<29, ValueMask=BoolArg-1 };
+    // For a mixed pair the low byte stays available to scalar() for T.
+    __device__ unsigned mixedArgument(unsigned t,unsigned arg) {
+        unsigned value=arg&ValueMask;
+        if (!t || t>255 || value>(ValueMask>>8)) {
+            fail("mixed template argument out of range");
+            return 0;
+        }
+        return MixedArg|(arg&(IntArg|BoolArg))|(value<<8)|t;
+    }
+    __device__ bool bindValue(unsigned key,unsigned arg) {
+        if (nconstant==Locals) { fail("too many constants"); return false; }
+        unsigned value=arg&ValueMask;
+        if (arg&MixedArg) value>>=8;
+        constants[nconstant++]={ns,key,(arg&BoolArg)?Bool:Int,value};
+        return true;
+    }
     __device__ unsigned literalArgument() {
         if (match("true")) return BoolArg|1;
         if (match("false")) return BoolArg;
@@ -55,7 +92,15 @@
     }
     __device__ void valueFunction(bool boolean) {
         unsigned key=ident();
+        if (paramName && same(paramName,key)) { fail("duplicate template parameter"); return; }
         need(TK_GT,"expected one integral template parameter");
+        bool structure=take(TK_STRUCT), cls=!structure && match("class");
+        if (structure || cls) {
+            if (!paramName) { fail("class template requires a type parameter"); return; }
+            classInstances(cls,pos,key,boolean);
+            specialization=0;
+            return;
+        }
         unsigned start=pos;
         while (ok() && kind()!=TK_LPAREN && kind()!=TK_EOF && kind()!=TK_SEMI) ++pos;
         unsigned id=pos;
@@ -70,16 +115,26 @@
         }
         if (depth) { fail("unterminated function template"); return; }
         unsigned end=pos, first=nfunc;
-        for (unsigned i=end;i+4<ts.total_tokens && ok();++i) {
-            if (!valueId(i+1) || !same(id,i+1)) continue;
-            pos=i+2;
-            unsigned arg=literalArgument();
+        for (unsigned i=nextTemplateId(end);i+4<ts.total_tokens && ok();i=nextTemplateId(i+1)) {
+            if (!same(id,i+1)) continue;
+            pos=i+1;
+            unsigned arg;
+            if (paramName) {
+                ++pos;
+                unsigned t=argumentType();
+                if (!t || !take(TK_COMMA)) continue;
+                arg=mixedArgument(t,literalArgument());
+                if (!take(TK_GT) || kind()!=TK_LPAREN) continue;
+            } else {
+                if (!valueId(pos)) continue;
+                ++pos;
+                arg=literalArgument();
+            }
             if (boolean!=bool(arg&BoolArg)) { fail("template argument kind mismatch"); return; }
             bool seen=false;
             for (unsigned j=first;j<nfunc;++j) if (funcs[j].specialization==arg) seen=true;
             if (seen) continue;
-            if (nconstant==Locals) { fail("too many constants"); return; }
-            constants[nconstant++]={ns,key,boolean?Bool:Int,arg&ValueMask};
+            if (!bindValue(key,arg)) return;
             pos=start;
             specialization=arg;
             definition(false);
@@ -95,6 +150,12 @@
         if (!match("typename") && !match("class")) { fail("expected type parameter"); return; }
         paramName=ident();
         if (take(TK_COMMA)) {
+            bool integer=take(TK_INT_KW);
+            if (integer || match("bool")) {
+                valueFunction(!integer);
+                paramName=0;
+                return;
+            }
             if (!match("typename") && !match("class")) { fail("expected second type parameter"); return; }
             paramSecond=ident();
             if (same(paramName,paramSecond)) fail("duplicate template parameter");

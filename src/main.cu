@@ -67,7 +67,7 @@ struct CliOpts {
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
     int ptx_sm = 0;
-    bool emit_host = false;
+    bool emit_host = false, device_only = false;
     bool cpp = false;
     bool host_cpp = false;
     std::string cpp_std = "c++20";
@@ -80,7 +80,7 @@ struct CliOpts {
 };
 
 static inline std::string fast_stem(const std::string& p) {
-    size_t slash = p.find_last_of('/');
+    size_t slash = p.find_last_of("/\\");
     size_t start = (slash == std::string::npos) ? 0 : (slash + 1);
     size_t dot = p.find_last_of('.');
     if (dot != std::string::npos && dot > start) {
@@ -132,6 +132,7 @@ static void print_usage(FILE* fp) {
         "  --cxx-backend=host     Use installed C++ toolchain and vendor STL (-std=c++17/20/23)\n"
         "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
+        "  --device-only          Emit PTX from device definitions, skipping host code\n"
         "  --ptx, -ptx            Emit device PTX for one .cu file (automatic for .cu)\n"
         "  -arch=sm_86|sm_120     Select PTX target (default sm_86)\n"
         "  -o <file>              Output executable (or object file with -c)\n"
@@ -197,7 +198,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.cpp_std=a.substr(5);
             continue;
         }
-        if (a == "--ptx" || a == "-ptx" || a == "--emit-host") {
+        if (a == "--ptx" || a == "-ptx" || a == "--emit-host" || a == "--device-only") {
+            if (a == "--device-only") opt.device_only = true;
             if (a == "--emit-host") opt.emit_host = true;
             if (!opt.ptx_sm) opt.ptx_sm = 86;
             continue;
@@ -272,8 +274,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         return false;
     }
     if (opt.cpp) {
-        if (opt.inputs.size()!=1 || opt.ptx_sm || opt.arch!=ARCH_D_IR_PIPELINE) {
-            fprintf(stderr,"gpucc: C++ requires one source and Arch D\n");
+        bool batch=!opt.host_cpp && !opt.out_dir.empty() && opt.out_file.empty() && opt.compile_only;
+        for (const auto& input:opt.inputs)
+            if (!has_suffix(input,".cpp") && !has_suffix(input,".cc") && !has_suffix(input,".cxx")) batch=false;
+        if ((opt.inputs.size()!=1 && !batch) || opt.ptx_sm || opt.arch!=ARCH_D_IR_PIPELINE) {
+            fprintf(stderr,"gpucc: C++ requires Arch D and one source or -c --outdir with GPU C++ sources\n");
             return false;
         }
         std::error_code ec;
@@ -286,14 +291,21 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back("__cplusplus=201703L");
     }
     if (opt.ptx_sm) {
-        if (opt.inputs.size() != 1 || !has_suffix(opt.inputs.front(), ".cu") ||
-            !opt.out_dir.empty() || !opt.emit_archive.empty() || !opt.link_inputs.empty() ||
+        if (opt.device_only && opt.emit_host) {
+            fprintf(stderr,"gpucc: --device-only conflicts with --emit-host\n");
+            return false;
+        }
+        bool batch=!opt.out_dir.empty() && opt.out_file.empty() && !opt.emit_host;
+        bool cudaOnly=!opt.inputs.empty();
+        for (const auto& input:opt.inputs) cudaOnly &= has_suffix(input,".cu");
+        if (!cudaOnly || (!batch && (opt.inputs.size()!=1 || !opt.out_dir.empty())) ||
+            !opt.emit_archive.empty() || !opt.link_inputs.empty() ||
             !opt.link_flags.empty() || opt.arch != ARCH_D_IR_PIPELINE) {
-            fprintf(stderr, "gpucc: PTX requires a single .cu file and optional -o file.ptx\n");
+            fprintf(stderr, "gpucc: PTX requires a single .cu with optional -o, or .cu files with --outdir\n");
             return false;
         }
         opt.compile_only = true;
-        if (opt.out_file.empty())
+        if (!batch && opt.out_file.empty())
             opt.out_file = std::filesystem::path(opt.inputs.front()).replace_extension(opt.emit_host ? ".launch.hpp" : ".ptx").string();
         std::error_code ec;
         if (std::filesystem::equivalent(opt.inputs.front(), opt.out_file, ec)) {
@@ -303,6 +315,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back("__CUDACC__=1");
         opt.defines.push_back("__CUDA_ARCH__=" + std::to_string(opt.ptx_sm * 10));
     }
+    // Bound per-wave arenas and PTX scratch independently of the C pipeline.
+    if (opt.cpp || opt.ptx_sm) opt.batch_size=std::min(opt.batch_size,32u);
     return !opt.inputs.empty();
 }
 
@@ -527,7 +541,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+    bool enable_pch = (!opt.cpp && !opt.ptx_sm && opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = 0u;
     if (enable_pch) {
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
@@ -681,6 +695,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         } else {
             make_obj_names(opt.inputs[orig_idx], opt.out_dir, orig_idx, dup,
                            all_out_paths[pos], all_rel_names[pos]);
+            if (opt.ptx_sm) {
+                all_out_paths[pos]=std::filesystem::path(all_out_paths[pos]).replace_extension(".ptx").string();
+                all_rel_names[pos]=std::filesystem::path(all_rel_names[pos]).replace_extension(".ptx").string();
+            }
         }
     }
 
@@ -905,7 +923,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
         CompileProfile wp{};
         gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
-        if (opt.cpp && !gpu_lower_cpp(ts,d_tus,wp)) {
+        if (opt.cpp && !gpu_lower_cpp(ts,d_tus,w_count,wp)) {
             frontend_failed=true;
             break;
         }
@@ -932,7 +950,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         if (opt.ptx_sm) {
-            if (!gpu_emit_ptx(ts, opt.ptx_sm, opt.emit_host, obj_out, wp)) {
+            if (!gpu_emit_ptx(ts, d_tus, w_count, opt.ptx_sm, opt.emit_host, opt.device_only, obj_out, wp)) {
                 frontend_failed = true;
                 break;
             }

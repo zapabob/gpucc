@@ -13,8 +13,9 @@ Language coverage, diagnostics and ABI support are incomplete.
 | `.cpp`, `.cc`, `.cxx` | Device-side C++ lowering followed by the C pipeline | x86-64 object or host executable |
 | `.cu` | Scalar device helpers and kernels, shared memory and barriers | PTX for SM 86 or SM 120, or a Driver API launch header |
 
-The host reads files and drives CUDA. GPU C++ lowering uses one device
-thread per translation unit. The C pipeline parallelizes preprocessing,
+The host reads files and drives CUDA. GPU C++ lowering runs independent
+functions of a flat single input in parallel. Batches use separate GPU
+parsers for each file. The C pipeline parallelizes preprocessing,
 lexing, indexing and code generation. A host linker produces executables.
 On Linux, complex inline assembly can require host processing.
 
@@ -39,12 +40,32 @@ Use `-arch=sm_120` for the 5060 Ti. The archive includes the compiler,
 bundled headers, example sources and documentation. Building from source
 also provides the test drivers.
 
+## Batch compilation from source
+
+Use one language and one set of flags per command. The GPU processes C++
+translation units in parallel and schedules PTX generation independently
+for each function across CUDA inputs. Run from the repository root.
+
+```powershell
+.\build-win\gpucc.exe -c --outdir build-win\cpp --profile tests\cpp_templates.cpp tests\cpp_ranges.cpp
+.\build-win\gpucc.exe --device-only --outdir build-win\ptx --profile tests\ptx_kernels.cu
+```
+
+Pass more `.cu` files in the same invocation to share startup costs.
+Use `--batch-size N` to limit memory use. CUDA and GPU C++ process at most
+32 files per wave. A failed wave may leave outputs from earlier waves.
+The native host C++ mode and `--emit-host` still take one source.
+
 ## Strata on Windows
 
 Build gpucc from this checkout. The opt-in [Strata integration](docs/strata.md)
 uses GPU-generated Win64 objects for the ten bundled Zstd decoder sources.
-The original engine builds its C++ and CUDA code with MSVC and NVCC. A
-separate test links the real Strata reader and checks a synthetic manifest.
+Set `GPUCC_STRATA_S2=ON` to also compile the original S2 dequantization
+and GEMV kernels to PTX with gpucc. `GPUCC_STRATA_NORM=ON` enables the two
+weighted RMSNorm specializations. The integration embeds both SM 86 and
+SM 120 modules in `strata_kernels`. MSVC compiles the launch bridge and
+host C++ code. NVCC compiles the remaining CUDA files. Separate checks
+exercise the real reader and Strata's own S2 parity tests.
 Use a fresh Ninja build directory to try it without changing another build.
 
 ## What the GPU C++ path accepts
@@ -53,7 +74,8 @@ Use a fresh Ninja build directory to try it without changing another build.
   virtual destruction, pointer `dynamic_cast` and class `typeid` comparisons.
 - Function templates with one or two numeric type parameters. Class templates
   support concrete type arguments, constructors and `operator()`. Free functions
-  also accept a single explicit integer or boolean template value.
+  also accept a single explicit integer or boolean template value. Both
+  functions and classes accept a type followed by an integer or boolean.
 - Selected library operations, including `vector`, `array`, `string`,
   `optional`, `functional`, `algorithm`, `numeric`, `iterator` and `bit`.
 

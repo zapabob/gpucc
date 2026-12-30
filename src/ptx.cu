@@ -19,55 +19,18 @@ static bool diagnose(const Error& error) {
     fprintf(stderr,"gpucc: CUDA token %u: %s\n",error.at+1,error.why);
     return true;
 }
-}
-
-bool gpu_emit_ptx(const TokenStreamSoA& ts, int sm, bool emitHost, CompiledObjResult& output, CompileProfile& profile) {
-    using namespace gpucc_ptx;
-    using Clock = std::chrono::steady_clock;
-    auto start=Clock::now();
-    Buffer<Module> module(1);
-    CUDA_CHECK(cudaMemset(module.data,0,sizeof(Module)));
-    index_functions<<<1,1>>>(ts,module.data);
-    CUDA_CHECK(cudaGetLastError());
-    Module host{};
-    CUDA_CHECK(cudaMemcpy(&host,module.data,sizeof(host),cudaMemcpyDeviceToHost));
-    if (diagnose(host.error)) return false;
-    Buffer<Slice> slices(host.count);
-    Buffer<char> text(host.count*SliceBytes);
-    CUDA_CHECK(cudaMemset(slices.data,0,host.count*sizeof(Slice)));
-    emit_functions<<<(host.count+31)/32,32>>>(ts,module.data,slices.data,text.data,emitHost);
-    CUDA_CHECK(cudaGetLastError());
-    std::vector<Slice> info(host.count);
-    CUDA_CHECK(cudaMemcpy(info.data(),slices.data,host.count*sizeof(Slice),cudaMemcpyDeviceToHost));
-    for (const auto& slice : info) if (diagnose(slice.error)) return false;
-    auto transfer=Clock::now();
-    std::string header=".version 8.7\n.target sm_"+std::to_string(sm)+"\n.address_size 64\n\n";
-    std::string wrappers;
-    for (unsigned i=0;i<host.count;++i) {
-        if (host.functions[i].dynamic) {
-            header+=".extern .shared .align 4 .b8 $gpucc_dynamic[];\n";
-            break;
-        }
+static std::string launchHeader(const std::string& header,const std::string& wrappers) {
+    // Numeric bytes avoid compiler limits on concatenated string literals.
+    std::string cpp="#pragma once\n#include <cuda.h>\nnamespace gpucc_generated {\n"
+                    "inline constexpr unsigned char ptx[] = {\n";
+    unsigned col=0;
+    for (unsigned char c : header) {
+        cpp+=std::to_string(c);
+        cpp+=',';
+        if (++col==24) { cpp+='\n'; col=0; }
     }
-    std::vector<char> chunk(SliceBytes);
-    for (unsigned i=0;i<host.count;++i) {
-        const Slice& slice=info[i];
-        CUDA_CHECK(cudaMemcpy(chunk.data(),text.data+i*SliceBytes,slice.size,cudaMemcpyDeviceToHost));
-        header.append(chunk.data(),slice.ptxBytes);
-        wrappers.append(chunk.data()+slice.ptxBytes,slice.size-slice.ptxBytes);
-    }
-    if (emitHost) {
-        // Numeric bytes avoid compiler limits on concatenated string literals.
-        std::string cpp="#pragma once\n#include <cuda.h>\nnamespace gpucc_generated {\n"
-                        "inline constexpr unsigned char ptx[] = {\n";
-        unsigned col=0;
-        for (unsigned char c : header) {
-            cpp+=std::to_string(c);
-            cpp+=',';
-            if (++col==24) { cpp+='\n'; col=0; }
-        }
-        cpp+="0};\ninline CUresult load(CUmodule* module) { return cuModuleLoadData(module,ptx); }\n";
-        cpp+=R"host(
+    cpp+="0};\ninline CUresult load(CUmodule* module) { return cuModuleLoadData(module,ptx); }\n";
+    cpp+=R"host(
 struct Shape {
     long long x,y,z;
     constexpr Shape(long long x_, long long y_=1, long long z_=1) : x(x_),y(y_),z(z_) {}
@@ -105,15 +68,76 @@ inline CUresult dispatch(CUfunction kernel, Shape grid, Shape block, long long b
                           unsigned(bytes),stream,args,nullptr);
 }
 )host";
-        header=cpp+wrappers+"} // namespace gpucc_generated\n";
+    return cpp+wrappers+"} // namespace gpucc_generated\n";
+}
+}
+
+bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, int sm, bool emitHost, bool deviceOnly, CompiledObjResult& output, CompileProfile& profile) {
+    using namespace gpucc_ptx;
+    using Clock = std::chrono::steady_clock;
+    auto start=Clock::now();
+    Buffer<Module> module(count);
+    CUDA_CHECK(cudaMemset(module.data,0,sizeof(Module)*count));
+    index_functions<<<count,1>>>(ts,tus,module.data,deviceOnly);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<Module> modules(count);
+    CUDA_CHECK(cudaMemcpy(modules.data(),module.data,sizeof(Module)*count,cudaMemcpyDeviceToHost));
+    std::vector<Job> jobs;
+    for (unsigned i=0;i<count;++i) {
+        if (diagnose(modules[i].error)) return false;
+        for (unsigned j=0;j<modules[i].count;++j) jobs.push_back({i,j});
     }
+    unsigned n=unsigned(jobs.size());
+    Buffer<Job> deviceJobs(n);
+    CUDA_CHECK(cudaMemcpy(deviceJobs.data,jobs.data(),n*sizeof(Job),cudaMemcpyHostToDevice));
+    Buffer<Slice> slices(n);
+    Buffer<char> text(n*SliceBytes), packed(n*SliceBytes);
+    Buffer<unsigned> cursor(1);
+    CUDA_CHECK(cudaMemset(cursor.data,0,sizeof(unsigned)));
+    CUDA_CHECK(cudaMemset(slices.data,0,n*sizeof(Slice)));
+    emit_functions<<<n,1>>>(ts,module.data,deviceJobs.data,slices.data,text.data,emitHost);
+    CUDA_CHECK(cudaGetLastError());
+    pack_slices<<<n,256>>>(slices.data,text.data,packed.data,cursor.data);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<Slice> info(n);
+    CUDA_CHECK(cudaMemcpy(info.data(),slices.data,n*sizeof(Slice),cudaMemcpyDeviceToHost));
+    size_t used=0;
+    for (const auto& slice : info) {
+        if (diagnose(slice.error)) return false;
+        used+=slice.size;
+    }
+    auto transfer=Clock::now();
+    std::vector<char> chunk(used);
+    CUDA_CHECK(cudaMemcpy(chunk.data(),packed.data,used,cudaMemcpyDeviceToHost));
     auto& bytes=output.elf_buf;
-    bytes.assign(header.begin(),header.end());
+    bytes.clear();
+    output.tu_size.resize(count);
+    output.tu_off.resize(count);
+    unsigned job=0;
+    for (unsigned tu=0;tu<count;++tu) {
+        const auto& host=modules[tu];
+        std::string header=".version 8.7\n.target sm_"+std::to_string(sm)+"\n.address_size 64\n\n";
+        std::string wrappers;
+        for (unsigned i=0;i<host.count;++i) {
+            if (host.functions[i].dynamic) {
+                header+=".extern .shared .align 4 .b8 $gpucc_dynamic[];\n";
+                break;
+            }
+        }
+        for (unsigned i=0;i<host.count;++i) {
+            const Slice& slice=info[job++];
+            const char* data=chunk.data()+slice.offset;
+            header.append(data,slice.ptxBytes);
+            wrappers.append(data+slice.ptxBytes,slice.size-slice.ptxBytes);
+        }
+        if (emitHost) header=launchHeader(header,wrappers);
+        output.tu_off[tu]=uint32_t(bytes.size());
+        output.tu_size[tu]=uint32_t(header.size());
+        bytes.insert(bytes.end(),header.begin(),header.end());
+        profile.total_funcs+=host.kernels;
+    }
     output.total_bytes=uint32_t(bytes.size());
-    output.tu_size={output.total_bytes};
     output.tu_text_size=output.tu_size;
-    output.tu_off={0};
-    profile.total_funcs=host.kernels;
     profile.total_code_bytes=output.total_bytes;
     profile.gpu_func_parse_ir_ms=std::chrono::duration<double,std::milli>(transfer-start).count();
     profile.d2h_ms=std::chrono::duration<double,std::milli>(Clock::now()-transfer).count();

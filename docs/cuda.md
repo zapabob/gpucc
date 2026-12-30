@@ -1,6 +1,6 @@
 # CUDA device code to PTX
 
-A single `.cu` input selects the experimental PTX backend. The default output is a sibling `.ptx` targeting SM 86. Select SM 120 explicitly for Blackwell. The compiler GPU and the PTX target can differ.
+A `.cu` input selects the experimental PTX backend. The default output is a sibling `.ptx` targeting SM 86. Select SM 120 explicitly for Blackwell. The compiler GPU and the PTX target can differ.
 
 ```powershell
 .\build-win\gpucc.exe --ptx -arch=sm_86 tests\ptx_kernels.cu -o build-win\demo.ptx
@@ -11,7 +11,10 @@ ctest --test-dir build-win -R ptx_ -V
 
 The test driver loads the sample PTX through the CUDA Driver API. It checks all results against CPU calculations and verifies the untouched tail of a partial grid. Execution tests skip hardware targets absent from the visible device list. Assembly tests require a toolkit with both targets.
 
-The GPU indexes definitions and emits PTX 8.7 for each function in parallel. `ptxas` is used for validation. See [the CUDA examples](../tests/ptx_kernels.cu) for the supported syntax.
+For multiple `.cu` sources, pass `--outdir <dir>`. The GPU indexes definitions
+independently for each input and emits PTX 8.7 in parallel across functions
+and files. One 256-thread block per function packs the result for a bulk
+transfer. The host restores declaration order and writes one module per input. `ptxas` is used for validation. See [the CUDA examples](../tests/ptx_kernels.cu) for the supported syntax.
 
 - Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar `__device__` helpers before their callers. Overloads and recursion are unsupported.
 - Device helpers accept `__forceinline__` as a hint. PTX calls can remain.
@@ -24,7 +27,39 @@ The GPU indexes definitions and emits PTX 8.7 for each function in parallel. `pt
 - A void host wrapper can contain a sequence of `kernel<<<grid, block[, bytes[, stream]]>>>(args);` calls to earlier definitions. Pass named arguments. Grid and block sizes accept scalars, `dim3(x[, y[, z]])` expressions, named `dim3` parameters and local constructor declarations. Missing axes default to one. Read `.x`, `.y` and `.z` in launch arithmetic. Use `sizeof(int)`, `sizeof(unsigned)` or `sizeof(float)` to calculate byte counts. Use `cudaStream_t` or `CUstream` parameters for streams, or zero for the default stream. Plain PTX retains launches as comments.
 - Limits per input are 64 definitions and 16 named parameters per definition. Each function has 64 live names, 512 virtual register indices and 64 KiB of generated text before embedding. Diagnostics refer to preprocessed token positions. CUDA runtime headers, general C++ and device-side launches are outside this subset.
 
-### Generated Driver API launches
+### Device definitions in a mixed source file
+
+Use `--device-only` for a PTX module without the host wrappers. For example,
+from the gpucc checkout with the Strata engine path in `$engine`:
+
+```powershell
+.\build-win\gpucc.exe --device-only -arch=sm_120 "-I$engine/include" "$engine/src/kernels/cuda/s2_gemv.cu" -o build-win/s2.ptx
+```
+
+The GPU scans preprocessed tokens for explicit device definitions. It skips
+host function bodies, flattens namespace names and rejects duplicate function
+names. This mode does not validate host logic, implement C++ name lookup or
+resolve general template overloads. Do not combine it with `--emit-host`. Missing vendor
+headers cannot supply declarations or macros through this mode.
+
+Supported kernel parameters additionally include signed `long long` scalars
+and `uint8_t*` or `uint16_t*` global pointers. Narrow loads promote to `int`.
+A local pointer may alias a compatible global pointer plus an element offset.
+Kernels can use literal `constexpr int` namespace constants, signed 64-bit
+index arithmetic, unsigned 64-bit `std::size_t`, integer shifts and bitwise AND, scalar casts and `+=`,
+and `__half2float(__ushort_as_half(bits))`. Shared arrays and device helper
+signatures retain their original 32-bit limits.
+
+For a `template<int N> __global__ void k(...)` definition the GPU indexes
+literal launches such as `k<256><<<...>>>(...)` later in the same file.
+It emits one `k$256` entry for that value, even for multiple call sites.
+The launch is used to select the specialization only. Signed nonnegative
+32-bit literals are supported. The same path accepts global pointer `+=`,
+`>>=` loop updates and `rsqrtf` lowered to `rsqrt.approx.f32`. It does
+not implement type parameters, arbitrary constant expressions or device
+helper templates.
+
+## Generated Driver API launches
 
 ```powershell
 .\build-win\gpucc.exe --emit-host -arch=sm_86 tests\ptx_kernels.cu -o build-win\kernels.hpp
