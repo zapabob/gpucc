@@ -111,26 +111,35 @@ int main() {
 }
 ```
 
-- Define names before use. One namespace level, integer function overloads,
-  `int`, `unsigned`, `void` results, named parameters, scalar lvalue references,
-  initialized locals, arithmetic, comparisons, conditional expressions, assignments,
-  calls and a final return are supported. Overload resolution requires exact
-  scalar types. Reference arguments must be lvalues.
-- Use public `struct` or `class` aggregates with integer fields before inline
+- Define names before use. One namespace level, `int`, `unsigned`, `float`,
+  `double`, `void` results, initialized locals, scalar lvalue references and
+  overloaded functions are supported. Calls require exact scalar types. Use
+  `1.0f` for a float and `1.0` for a double. Mixed floating arithmetic and
+  assignment to floating destinations are supported. Use matching types for
+  integer operands, conditional branches and reference bindings.
+- Control flow includes scoped blocks, `if/else`, `for`, `while`, `do/while`,
+  `switch` with integer constant cases, `break`, `continue` and early returns.
+  Put case-local declarations in braces. Non-void functions need a return on
+  all paths. Use a final return when the compiler cannot prove this for a loop
+  or switch. Conditions support `!`, short-circuit `&&` and `||`, comparisons
+  and `?:`. Use `++`, `--` and compound arithmetic assignments as statements
+  or loop updates. See [the floating-point and loop sample](tests/cpp_flow.cpp).
+- Use public `struct` or `class` aggregates with scalar fields before inline
   methods. Initialize all fields in order with braces. Methods receive an
   implicit object pointer. Const methods cannot modify fields.
-- Integer `constexpr` variables are evaluated on the GPU. A `constexpr` function
-  has value parameters and one return expression. Single-type function templates
-  are instantiated eagerly for both scalar types. Calls may specify the type
-  or select it by exact argument matching.
+- Scalar `constexpr` variables are evaluated on the GPU. Floating constants
+  must be finite. A `constexpr` function takes value parameters and has one
+  return expression of the declared type. Single-type function templates are
+  instantiated eagerly for the four scalar types. Floating specializations
+  that need integer remainder are omitted. Calls can specify a type explicitly.
 - `main` and `extern "C"` keep their link names. Other functions use private
   `gcpp_` spelling for namespace, owner, name, specialization and parameter
   types. Use C linkage for MSVC interop. Native C++ ABI compatibility, standard
-  library headers, constructors, inheritance, exceptions, pointers, floating
-  point, loops and general C++ syntax are outside this initial subset.
+  library headers, constructors, inheritance, exceptions, pointers, `long double`,
+  range-based loops and general C++ syntax are outside this initial subset.
 - Per input limits include 128 function definitions after specialization,
   8 parameters per function, 64 local names, 32 aggregates of up to 16 fields,
-  4095 expression nodes, depth 16 and 256 KiB of lowered text. Errors report
+  4095 expression nodes, 128 active case labels, depth 16 and 256 KiB of lowered text. Errors report
   preprocessed token positions. See [the interop sample](tests/cpp_subset.cpp).
 
 ## CUDA device code to PTX
@@ -262,7 +271,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
 - [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
 - [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [x] **Initial C++ subset**. GPU lowering, aggregate methods, references, integer overloads, constexpr and function templates
+- [x] **Initial C++ subset**. GPU lowering, aggregate methods, references, numeric overloads, constexpr, function templates and control flow
 
 ---
 
