@@ -137,3 +137,43 @@ reject("void f(int a[][2]){} void g(){int b[2][3]; f(b);}" "no viable overload")
 reject("void f(float x){} void f(int x){} void g(){f(1.25);}" "ambiguous overload")
 reject("void f(float x,int y){} void f(int x,float y){} void g(){f(1,1);}" "ambiguous overload")
 reject("constexpr int x=1e30; int main(){return x;}" "conversion out of range")
+
+run(0 "${compiler}" -c "${src}/cpp_library.cpp" -o library.obj)
+run(0 cl /nologo /MTd /W4 /WX /std:c++17 /O2 /c
+    /Dapply_callback=ref_callback /Dapply_binary=ref_binary /Dranges=ref_ranges
+    /Dallocation=ref_allocation /Dcontainers=ref_containers /Dfixed_array=ref_array
+    /Dstrings=ref_strings /Foref_lib.obj "${src}/cpp_library.cpp")
+run(0 cl /nologo /MTd /W4 /WX /std:c++17 /O2 "${src}/cpp_library_host.cpp" ref_lib.obj library.obj)
+run(0 ./cpp_library_host.exe)
+message(STATUS "${log}")
+
+file(WRITE library_main.cpp [=[
+#include <vector>
+#include <algorithm>
+#include <string>
+int inc(int x) { return x + 1; }
+int main() {
+    int (*f)(int) = inc;
+    std::vector<int> v = {41, 20};
+    std::sort(v.begin(), v.end());
+    std::string s = "x";
+    int* p = new int(f(v.back()));
+    int result = *p;
+    delete p;
+    if (s.size() != 1) return 1;
+    return result;
+}
+]=])
+run(0 "${compiler}" library_main.cpp -o library_main.exe)
+run(42 ./library_main.exe)
+run(0 "${compiler}" "${src}/cpp_heap.cpp" -o cpp_heap.exe)
+run(42 ./cpp_heap.exe)
+
+reject("double g(double x){return x;} void f(){int (*fn)(int)=g;}" "invalid implicit conversion")
+reject("void f(int (*fn)(int)){fn(1,2);}" "wrong callback argument count")
+reject("void f(){delete 1;}" "delete requires an object pointer")
+reject("void f(){int* p=new int[1.5];}" "expected integer allocation count")
+reject("void f(){const std::vector<int> v={1}; v.push_back(2);}" "cannot mutate const container")
+reject("void f(int* a,double* b){std::sort(a,b);}" "expected matching scalar iterators")
+reject("void f(){std::array<int,0> a{};}" "invalid std::array extent")
+reject("void f(){std::vector<int> v; v.unknown();}" "unsupported container member")

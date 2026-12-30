@@ -265,6 +265,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr,"gpucc: C++ output would overwrite input\n");
             return false;
         }
+        if (!opt.nostdinc) opt.inc_dirs.push_back(opt.builtin_inc+"/cpp");
         opt.defines.push_back("__cplusplus=201703L");
     }
     if (opt.ptx_sm) {

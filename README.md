@@ -121,8 +121,11 @@ int main() {
 - Typed pointers support `&`, `*`, `[]`, `->`, `nullptr`, pointer offsets,
   differences, comparisons and prefix/postfix updates. Keep pointee qualifiers
   when passing addresses. Use `void*` to hold an object address without dereferencing
-  it. Declarators allow up to four stars. Function pointers and arbitrary nested
-  declarators are outside the subset.
+  it. Declarators allow up to four stars. For function pointers use
+  `int (*fn)(int)` in a parameter or local declaration, or define a global
+  `using` or `typedef` alias. Assign a matching free function, optionally
+  with `&`, then call `fn(x)` or `(*fn)(x)`. An explicit signature selects
+  an overload. Member pointers and arbitrary nested declarators are excluded.
 - One- and two-dimensional fixed arrays work at file and block scope. The outer
   bound can be inferred from a brace list. Use nested lists for matrix rows.
   Arrays decay to pointers for calls. A matrix parameter such as `int a[][3]`
@@ -149,9 +152,40 @@ int main() {
   that need integer remainder are omitted. Calls can specify a type explicitly.
 - `main` and `extern "C"` keep their link names. Other functions use private
   `gcpp_` spelling for namespace, owner, name, specialization and parameter
-  types. Use C linkage for MSVC interop. Native C++ ABI compatibility, standard
-  library headers, constructors, inheritance, exceptions, `long double`,
-  range-based loops and general C++ syntax are outside this initial subset.
+  types. Use C linkage for MSVC interop. Native C++ ABI compatibility,
+  user-defined constructors and destructors, inheritance, exceptions,
+  `long double` and general C++ syntax are outside this subset.
+
+#### Heap allocation and standard library subset
+
+The GPU lowers supported C++ operations to C and emits the required helpers
+for each translation unit. The resulting host program uses the CRT heap.
+Use `new T(value)`, `new T[n]()`, `delete` and `delete[]` for numeric types
+(`int`, `unsigned`, `float`, `double`). Plain aggregates support default or
+empty initialization. Pair each allocation with the matching delete.
+`new (std::nothrow)` returns null on allocation failure. Ordinary allocation
+failure and out-of-range `at()` abort the program. Counts are limited to
+2,147,483,647. `<cstdlib>` supports `std::malloc`, `calloc`, `realloc` and
+`free` with explicit `static_cast<T*>` from `void*`.
+
+The headers in `include/cpp` mark built-in operations. The compiler does
+not parse a vendor STL or export its container ABI. See the
+[callback and library example](tests/cpp_library.cpp).
+
+- Local `std::vector<T>` and `std::array<T,N>` support the numeric types
+  above, brace lists, subscripting, `at`, `size`, `empty`, `data`, `front`,
+  `back`, `begin` and `end`. Arrays support `fill` and 1 through 65536
+  elements. Vectors add size/value construction, `reserve`, `capacity`,
+  `resize`, `push_back`, `pop_back` and `clear`.
+- Local `std::string` supports narrow C strings, `c_str`, `length`,
+  `append`, `+=` and vector-style access and mutation. C string inputs end
+  at the first NUL. Character literals are limited to ASCII.
+- Use range-based loops over named local containers or one-dimensional
+  arrays. Vector and string storage is released on scope exit, including
+  early returns and loop jumps. Container copying and nesting are unsupported.
+- Use matching numeric pointer ranges with `std::sort` (optional binary
+  bool comparator), `reverse`, `copy`, unary `transform`, `find`, `fill`,
+  `iota` and `accumulate`. Scalar `min`, `max` and `swap` are also available.
 - Per input limits include 128 function definitions after specialization,
   8 parameters per function, 64 local names, 32 aggregates of up to 16 fields,
   4095 expression nodes, 128 derived pointer types, 128 active case labels,

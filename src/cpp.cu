@@ -23,7 +23,11 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, CompileProfile& profile) {
         CUDA_CHECK(cudaMalloc(&ts.d_src,ts.src_cap));
     }
     ts.src_size=result.size;
-    CUDA_CHECK(cudaMemcpy(ts.d_src,parser->out,result.size,cudaMemcpyDeviceToDevice));
+    // The device discovers the required runtime helpers while parsing and
+    // appends their definitions. Put them ahead of their callers for C lookup.
+    unsigned prefix=result.size-result.body;
+    if (prefix) CUDA_CHECK(cudaMemcpy(ts.d_src,parser->out+result.body,prefix,cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(ts.d_src+prefix,parser->out,result.body,cudaMemcpyDeviceToDevice));
     CUDA_CHECK(cudaFree(parser));
     TuDesc desc{};
     CUDA_CHECK(cudaMemcpy(&desc,tu,sizeof(desc),cudaMemcpyDeviceToHost));

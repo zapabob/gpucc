@@ -25,7 +25,7 @@ build/arch_d.o: src/arch_d.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_en
 build/ptx.o: src/ptx.cu src/gpu_ptx_emit.cuh src/ptx_api.hpp src/common.cuh src/compiler_api.hpp | build
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
-build/cpp.o: src/cpp.cu src/cpp_api.hpp src/gpu_cpp_lower.cuh src/common.cuh src/compiler_api.hpp | build
+build/cpp.o: src/cpp.cu src/cpp_api.hpp src/gpu_cpp_lower.cuh src/gpu_cpp_library.inl src/gpu_cpp_runtime.inl src/common.cuh src/compiler_api.hpp | build
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
 build/main.o: src/main.cu src/cpp_api.hpp src/ptx_api.hpp src/common.cuh src/compiler_api.hpp src/host_vfs.hpp | build
