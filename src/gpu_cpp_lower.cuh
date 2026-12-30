@@ -6,9 +6,11 @@
 namespace gpucc_cpp {
 constexpr unsigned Args=8, Functions=128, Locals=64, Records=32, Fields=16;
 constexpr unsigned Nodes=4096, MaxDepth=16;
-enum : unsigned { Void, Int, UInt, Float, Double, Record };
+enum : unsigned { Void, Bool, Int, UInt, Float, Double, Record, Null=63, Ptr=64 };
 struct Result { unsigned size, at; char error[112]; };
-struct Var { unsigned name, type; bool ref, readonly; };
+struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; };
+// Intern derived types. A nonzero width denotes a pointer to an array row.
+struct Pointer { unsigned base, width; bool readonly; };
 struct Aggregate { unsigned ns, name, count; Var fields[Fields]; };
 struct Function {
     unsigned ns, owner, name, type, specialization, count, body;
@@ -16,12 +18,13 @@ struct Function {
     Var params[Args];
 };
 struct Constant { unsigned ns,name,type; uint64_t value; };
-enum Op { Literal, Local, Member, Call, Negate, Not, Binary, Conditional };
+enum Op { Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Binary, Conditional };
 struct Node {
     Op op;
     unsigned type, left, right, args[Args];
     uint64_t value;
     bool lvalue, readonly;
+    unsigned extent;
 };
 
 struct Parser {
@@ -31,8 +34,11 @@ struct Parser {
     unsigned nfunc, nlocal, nrecord, nconstant, nnodes, budget;
     unsigned loops, switches, ncase, cases[128], scopeBase, breaks;
     bool integerOnly;
+    unsigned nptr;
+    Pointer pointers[128];
     Function funcs[Functions];
-    Var locals[Locals];
+    Var locals[Locals], globals[Locals];
+    unsigned nglobal, scopes[Locals];
     Aggregate records[Records];
     Constant constants[Locals];
     Node nodes[Nodes];
@@ -103,16 +109,79 @@ struct Parser {
         for (unsigned i=0;i<f.count;++i) {
             const Var& v=f.params[i];
             if (v.ref) ch(v.readonly?'K':'R');
-            ch(typeCode(v.type));
+            unsigned t=v.type;
+            while (pointer(t)) {
+                Pointer p=info(t);
+                ch(p.readonly?'Q':'P');
+                if (p.width) { ch('A'); num(p.width); ch('_'); }
+                t=p.base;
+            }
+            if (record(t)) {
+                const Aggregate& r=records[t-Record];
+                if (r.ns) { ch('N'); name(r.ns,true); }
+                ch('S'); name(r.name,true);
+            } else ch(typeCode(t));
         }
     }
     __device__ char typeCode(unsigned t) {
-        return t==Int?'i':t==UInt?'j':t==Float?'f':'d';
+        return t==Bool?'b':t==Int?'i':t==UInt?'j':t==Float?'f':'d';
     }
     __device__ bool numeric(unsigned t) { return t>Void && t<Record; }
     __device__ bool floating(unsigned t) { return t==Float || t==Double; }
-    __device__ bool assignable(unsigned dst,unsigned src) {
-        return dst==src || (floating(dst) && numeric(src));
+    __device__ bool record(unsigned t) { return t>=Record && t<Record+nrecord; }
+    __device__ bool pointer(unsigned t) { return t>=Ptr && t<Ptr+nptr; }
+    __device__ bool integral(unsigned t) { return t>=Bool && t<=UInt; }
+    __device__ bool scalarValue(unsigned t) { return numeric(t) || pointer(t) || t==Null; }
+    __device__ Pointer info(unsigned t) { return pointers[t-Ptr]; }
+    __device__ unsigned ptr(unsigned base,bool ro,unsigned width=0) {
+        for (unsigned i=0;i<nptr;++i) {
+            Pointer p=pointers[i];
+            if (p.base==base && p.readonly==ro && p.width==width) return Ptr+i;
+        }
+        if (nptr==128) { fail("pointer type limit"); return Void; }
+        pointers[nptr]={base,width,ro};
+        return Ptr+nptr++;
+    }
+    __device__ unsigned stars(unsigned t,bool& ro) {
+        if (take(TK_CONST)) ro=true;
+        unsigned depth=0;
+        while (take(TK_STAR)) {
+            if (++depth>4) { fail("pointer depth limit"); return Void; }
+            t=ptr(t,ro); ro=take(TK_CONST);
+        }
+        return t;
+    }
+    __device__ bool nullValue(const Node& a) {
+        return a.type==Null || (a.op==Literal && (a.type==Int || a.type==UInt) && !a.value);
+    }
+    // Smaller ranks win. A promotion beats a general conversion. Adding
+    // const is viable, but cannot beat an unqualified exact match.
+    __device__ unsigned rank(unsigned dst,const Node& a) {
+        if (dst==a.type) return 0;
+        if (numeric(dst) && numeric(a.type))
+            return (dst==Double && a.type==Float) || (dst==Int && a.type==Bool) ? 2 : 3;
+        if (dst==Bool && pointer(a.type)) return 4;
+        if (pointer(dst)) {
+            if (nullValue(a)) return 3;
+            if (pointer(a.type)) {
+                Pointer d=info(dst), p=info(a.type);
+                if (d.base==p.base && d.width==p.width && d.readonly) return 1;
+                if (d.base==Void && (!p.readonly || d.readonly)) return 3;
+            }
+        }
+        return 99;
+    }
+    __device__ unsigned convert(unsigned dst,unsigned x) {
+        if (!ok() || nodes[x].type==dst) return x;
+        if (rank(dst,nodes[x])==99) { fail("invalid implicit conversion"); return 0; }
+        return node(Convert,dst,0,x);
+    }
+    __device__ unsigned common(unsigned a,unsigned b) {
+        unsigned l=nodes[a].type, r=nodes[b].type;
+        if (numeric(l) && numeric(r)) return l==Bool && r==Bool ? Int : l>r?l:r;
+        if (pointer(l) && rank(l,nodes[b])!=99) return l;
+        if (pointer(r) && rank(r,nodes[a])!=99) return r;
+        fail("incompatible operands"); return Void;
     }
     // The extra floating specializations must not invalidate a previously
     // valid integer template just because its body needs integer operations.
@@ -121,6 +190,7 @@ struct Parser {
         else fail(why);
     }
     __device__ unsigned scalar() {
+        if (match("bool")) return Bool;
         if (take(TK_FLOAT_KW)) return Float;
         if (take(TK_DOUBLE)) return Double;
         if (take(TK_INT_KW)) return Int;
@@ -129,8 +199,14 @@ struct Parser {
         return Void;
     }
     __device__ void typeText(unsigned t) {
-        if (t>=Record) { text("struct rec"); num(t); ch(' '); }
-        else text(t==Int?"int ":t==UInt?"unsigned ":t==Float?"float ":t==Double?"double ":"void ");
+        unsigned stars=0;
+        while (pointer(t)) {
+            if (info(t).width) { fail("unsupported pointer-to-row declaration"); return; }
+            ++stars; t=info(t).base;
+        }
+        if (record(t)) { text("struct rec"); num(t); ch(' '); }
+        else text(t==Bool?"_Bool ":t==Int?"int ":t==UInt?"unsigned ":t==Float?"float ":t==Double?"double ":"void ");
+        while (stars--) ch('*');
     }
     __device__ unsigned lookupRecord() {
         unsigned saved=pos, scope=ns;
@@ -158,7 +234,7 @@ struct Parser {
         for (unsigned i=0;i<r.count;++i) if (same(r.fields[i].name,id)) {
             unsigned x=node(Member,r.fields[i].type,i,object);
             nodes[x].lvalue=true;
-            nodes[x].readonly=object ? nodes[object].readonly : funcs[nfunc].readonly;
+            nodes[x].readonly=r.fields[i].readonly || (object ? nodes[object].readonly : funcs[nfunc].readonly);
             return x;
         }
         fail("unknown member");
@@ -175,27 +251,114 @@ struct Parser {
             } while (take(TK_COMMA));
             need(TK_RPAREN,"expected ')' after arguments");
         }
-        unsigned best=0;
-        for (unsigned i=0;i<nfunc && ok();++i) {
-            const Function& f=funcs[i];
-            if (!same(scope,f.ns) || !same(id,f.name) || f.owner!=nodes[object].type ||
-                f.count!=argc || (spec && f.specialization!=spec) ||
-                (object && nodes[object].readonly && !f.readonly)) continue;
-            bool exact=true;
-            for (unsigned j=0;j<argc;++j) {
-                const Node& a=nodes[n.args[j]];
-                Var p=f.params[j];
-                if (p.type!=a.type || (p.ref && (!a.lvalue || (!p.readonly && a.readonly)))) exact=false;
+        unsigned best=Functions;
+        // A viable candidate must dominate every other candidate per argument.
+        // Recheck the provisional winner so an earlier tie cannot be lost.
+        for (unsigned pass=0;pass<2;++pass) {
+            for (unsigned i=0;i<nfunc && ok();++i) {
+                const Function& f=funcs[i];
+                if (!same(scope,f.ns) || !same(id,f.name) || f.owner!=nodes[object].type ||
+                    f.count!=argc || (spec && f.specialization!=spec) ||
+                    (object && nodes[object].readonly && !f.readonly) || i==best) continue;
+                bool viable=true, better=false, worse=false;
+                for (unsigned j=0;j<argc;++j) {
+                    const Node& a=nodes[n.args[j]];
+                    Var p=f.params[j];
+                    unsigned score=rank(p.type,a);
+                    if (score==99 || (!spec && p.deduced && score>1) ||
+                        (p.ref && !p.readonly && (score || !a.lvalue || a.readonly))) {
+                        viable=false; break;
+                    }
+                    if (best!=Functions) {
+                        Var q=funcs[best].params[j];
+                        unsigned prior=rank(q.type,a);
+                        if (p.ref && q.ref && !a.readonly) { score+=p.readonly; prior+=q.readonly; }
+                        better|=score<prior; worse|=score>prior;
+                    }
+                }
+                if (!viable) continue;
+                if (best==Functions) { best=i; continue; }
+                if (!better && !worse) {
+                    better=!f.specialization && funcs[best].specialization;
+                    worse=f.specialization && !funcs[best].specialization;
+                }
+                if (pass && (!worse || better)) fail("ambiguous overload");
+                if (!pass && better && !worse) best=i;
             }
-            if (!exact) continue;
-            unsigned rank=f.specialization?1:2;
-            if (rank==best) fail("ambiguous overload");
-            if (rank>best) { best=rank; n.value=i; n.type=f.type; }
         }
-        if (!best) fail("no exact overload or invalid reference binding");
+        if (best==Functions) { fail("no viable overload or invalid reference binding"); return 0; }
+        n.value=best; n.type=funcs[best].type;
+        for (unsigned j=0;j<argc;++j) n.args[j]=convert(funcs[best].params[j].type,n.args[j]);
         return x;
     }
+    __device__ unsigned indirect(unsigned a,unsigned index=0) {
+        unsigned t=nodes[a].type;
+        if (!pointer(t) || !info(t).base) { fail("expected typed pointer"); return 0; }
+        Pointer p=info(t);
+        unsigned type=p.width?ptr(p.base,p.readonly):p.base;
+        unsigned x=node(index?Index:Deref,type,0,a,index);
+        nodes[x].extent=p.width;
+        nodes[x].lvalue=!p.width;
+        nodes[x].readonly=p.readonly;
+        return x;
+    }
+    __device__ unsigned byteSize(unsigned t) {
+        if (pointer(t) || t==Double) return 8;
+        if (t==Bool) return 1;
+        if (numeric(t)) return 4;
+        if (record(t)) {
+            const Aggregate& r=records[t-Record];
+            unsigned bytes=0, align=1;
+            for (unsigned i=0;i<r.count;++i) {
+                unsigned ft=r.fields[i].type;
+                unsigned size=pointer(ft) || ft==Double ? 8 : ft==Bool ? 1 : 4;
+                align=align<size?size:align;
+                bytes=((bytes+size-1)/size+1)*size;
+            }
+            return (bytes+align-1)/align*align;
+        }
+        fail("sizeof requires a complete type");
+        return 0;
+    }
+    __device__ unsigned increment(unsigned x,unsigned op,bool prefix) {
+        const Node& a=nodes[x];
+        if (!a.lvalue || a.readonly) fail("not a writable scalar");
+        if (!(numeric(a.type) && a.type!=Bool) && !(pointer(a.type) && info(a.type).base))
+            fail("invalid scalar update");
+        return node(prefix?Prefix:Postfix,a.type,op,x);
+    }
     __device__ unsigned primary(unsigned depth) {
+        if (kind()==TK_INC || kind()==TK_DEC) {
+            unsigned op=++pos;
+            return increment(expression(6,depth+1),op,true);
+        }
+        if (match("nullptr")) return node(Literal,Null);
+        if (match("true")) return node(Literal,Bool,1);
+        if (match("false")) return node(Literal,Bool,0);
+        if (take(TK_SIZEOF)) {
+            bool paren=take(TK_LPAREN);
+            unsigned t=paren ? scalar() : Void;
+            unsigned size;
+            if (t) {
+                bool ro=false;
+                size=byteSize(stars(t,ro));
+            } else {
+                unsigned x=expression(paren?0:6,depth+1);
+                const Node& v=nodes[x];
+                if (v.extent && pointer(v.type)) {
+                    Pointer p=info(v.type);
+                    size=byteSize(p.base)*v.extent*(p.width?p.width:1);
+                } else size=byteSize(v.type);
+            }
+            if (paren) need(TK_RPAREN,"expected ')' after sizeof");
+            return node(Literal,UInt,size);
+        }
+        if (take(TK_STAR)) return indirect(expression(6,depth+1));
+        if (take(TK_AMP)) {
+            unsigned a=expression(6,depth+1);
+            if (!nodes[a].lvalue) fail("address requires an lvalue");
+            return node(Address,ptr(nodes[a].type,nodes[a].readonly),0,a);
+        }
         if (take(TK_LPAREN)) {
             unsigned x=expression(0,depth+1);
             need(TK_RPAREN,"expected ')'");
@@ -203,8 +366,8 @@ struct Parser {
         }
         if (take(TK_BANG)) {
             unsigned x=expression(6,depth+1);
-            if (!numeric(nodes[x].type)) fail("expected scalar operand");
-            return node(Not,Int,0,x);
+            if (!scalarValue(nodes[x].type)) fail("expected scalar operand");
+            return node(Not,Bool,0,x);
         }
         if (take(TK_FLOAT)) {
             if (ts.d_flags[pos-1]&TF_LDOUBLE) fail("long double unsupported");
@@ -213,7 +376,8 @@ struct Parser {
         }
         if (take(TK_MINUS)) {
             unsigned x=expression(6,depth+1);
-            if (nodes[x].type!=Int && !floating(nodes[x].type)) fail("expected signed scalar");
+            if (!numeric(nodes[x].type)) fail("expected numeric scalar");
+            if (nodes[x].type==Bool) x=convert(Int,x);
             return node(Negate,nodes[x].type,0,x);
         }
         if (take(TK_INT)) {
@@ -230,12 +394,17 @@ struct Parser {
             unsigned i=j-1;
             Var v=locals[i];
             unsigned x=node(Local,v.type,i);
-            nodes[x].lvalue=true; nodes[x].readonly=v.readonly;
-            if (!take(TK_DOT)) return x;
-            if (v.type<Record) { fail("expected object"); return 0; }
-            unsigned field=ident();
-            if (take(TK_LPAREN)) return call(records[v.type-Record].ns,field,x,0,depth);
-            return member(v.type,field,x);
+            nodes[x].lvalue=!v.extent; nodes[x].readonly=v.readonly;
+            nodes[x].extent=v.extent;
+            return x;
+        }
+        for (unsigned i=0;i<nglobal;++i) {
+            Var v=globals[i];
+            if (!same(scopes[i],scope) || !same(v.name,id)) continue;
+            unsigned x=node(Global,v.type,i);
+            nodes[x].extent=v.extent;
+            nodes[x].readonly=true;
+            return x;
         }
         for (unsigned i=nconstant;i>0;--i) {
             Constant k=constants[i-1];
@@ -264,23 +433,61 @@ struct Parser {
     __device__ __noinline__ unsigned expression(int minPrec=0,unsigned depth=0) {
         if (depth>=MaxDepth || !ok()) { fail("expression nesting limit"); return 0; }
         unsigned x=primary(depth);
+        while (ok()) {
+            if (take(TK_LBRACK)) {
+                unsigned index=expression(0,depth+1);
+                need(TK_RBRACK,"expected ']'");
+                if (!integral(nodes[index].type)) fail("array index must be integral");
+                x=indirect(x,index);
+            } else if (kind()==TK_INC || kind()==TK_DEC) {
+                unsigned op=++pos;
+                x=increment(x,op,false);
+            } else if (kind()==TK_DOT || kind()==TK_ARROW) {
+                if (take(TK_ARROW)) x=indirect(x);
+                else ++pos;
+                unsigned t=nodes[x].type;
+                if (!record(t)) { fail("expected object"); return 0; }
+                unsigned field=ident();
+                if (take(TK_LPAREN)) x=call(records[t-Record].ns,field,x,0,depth);
+                else x=member(t,field,x);
+            } else break;
+        }
         while (ok() && precedence(kind())>=minPrec) {
             unsigned op=kind(), tok=++pos;
             unsigned y=expression(precedence(op)+1,depth+1);
-            unsigned l=nodes[x].type, r=nodes[y].type;
-            if (!numeric(l) || !numeric(r) || (l!=r && !floating(l) && !floating(r)))
-                fail("expected compatible scalar operands");
-            if (op==TK_PERCENT && (floating(l) || floating(r))) requireInteger("floating remainder unsupported");
-            x=node(Binary,precedence(op)<4?Int:(l>r?l:r),tok,x,y);
+            unsigned l=nodes[x].type, r=nodes[y].type, t=Bool;
+            if (op==TK_LAND || op==TK_LOR) {
+                if (!scalarValue(l) || !scalarValue(r)) fail("expected scalar operands");
+            } else if ((op==TK_PLUS || op==TK_MINUS) && pointer(l) && integral(r)) {
+                if (!info(l).base) fail("void pointer arithmetic");
+                t=l;
+            } else if (op==TK_PLUS && integral(l) && pointer(r)) {
+                if (!info(r).base) fail("void pointer arithmetic");
+                t=r;
+            } else if (op==TK_MINUS && pointer(l) && pointer(r)) {
+                unsigned p=common(x,y);
+                if (!pointer(p) || !info(p).base || info(l).base!=info(r).base)
+                    fail("incompatible pointer difference");
+                t=Int;
+            } else {
+                unsigned target=common(x,y);
+                if (precedence(op)>=4 && !numeric(target)) fail("invalid pointer arithmetic");
+                if (op==TK_PERCENT && floating(target)) requireInteger("floating remainder unsupported");
+                if (!pointer(target) || !info(target).width) {
+                    x=convert(target,x); y=convert(target,y);
+                }
+                if (precedence(op)>=4) t=target;
+            }
+            x=node(Binary,t,tok,x,y);
         }
         if (minPrec==0 && take(TK_QUEST)) {
             unsigned yes=expression(0,depth+1);
             need(TK_COLON,"expected ':' in conditional");
             unsigned no=expression(0,depth+1);
-            if (!nodes[x].type || nodes[x].type>=Record || !nodes[yes].type ||
-                nodes[yes].type>=Record || nodes[yes].type!=nodes[no].type)
-                fail("expected scalar condition and matching branches");
-            x=node(Conditional,nodes[yes].type,x,yes,no);
+            if (!scalarValue(nodes[x].type)) fail("expected scalar condition");
+            unsigned t=nodes[yes].type==nodes[no].type ? nodes[yes].type : common(yes,no);
+            if (!scalarValue(t)) fail("invalid conditional operands");
+            x=node(Conditional,t,x,convert(t,yes),convert(t,no));
         }
         return x;
     }
@@ -307,16 +514,49 @@ struct Parser {
         if (t==Float) ch('f');
         if (bits>>63) ch(')');
     }
+    // A scalar compound literal supplies block lifetime for a converted
+    // const reference. An exact lvalue binding keeps the original address.
+    __device__ void reference(unsigned x,unsigned depth) {
+        ch('&');
+        if (nodes[x].lvalue) emit(x,depth);
+        else {
+            ch('('); typeText(nodes[x].type); text("){");
+            emit(x,depth); ch('}');
+        }
+    }
     __device__ __noinline__ void emit(unsigned x,unsigned depth=0) {
         if (!ok() || depth>=MaxDepth) { fail("expression tree too deep"); return; }
         const Node& n=nodes[x];
         switch (n.op) {
+        case Prefix: case Postfix:
+            ch('(');
+            if (n.op==Prefix) name(n.value);
+            emit(n.left,depth+1);
+            if (n.op==Postfix) name(n.value);
+            ch(')');
+            break;
+        case Address: case Deref:
+            text(n.op==Address?"(&":"(*"); emit(n.left,depth+1); ch(')');
+            break;
+        case Index:
+            ch('('); emit(n.left,depth+1); text(")["); emit(n.right,depth+1); ch(']');
+            break;
+        case Convert:
+            if (pointer(n.type) && info(n.type).width) emit(n.left,depth+1);
+            else {
+                text("(("); typeText(n.type); ch(')'); emit(n.left,depth+1); ch(')');
+            }
+            break;
         case Literal:
-            if (floating(n.type)) fpLiteral(n.type,n.value);
+            if (n.type==Null) text("((void*)0)");
+            else if (floating(n.type)) fpLiteral(n.type,n.value);
             else if (n.type==Int && n.value>INT32_MAX) {
                 if (n.value==0x80000000u) text("(-2147483647-1)");
                 else { text("(-"); num(0u-n.value); ch(')'); }
             } else { num(n.value); if (n.type==UInt) ch('u'); }
+            break;
+        case Global:
+            text("gcpp_A"); num(n.value);
             break;
         case Local:
             if (locals[n.value].ref) text("(*");
@@ -334,8 +574,8 @@ struct Parser {
             if (n.left) { ch('&'); emit(n.left,depth+1); }
             for (unsigned i=0;i<f.count;++i) {
                 if (i || n.left) ch(',');
-                if (f.params[i].ref) ch('&');
-                emit(n.args[i],depth+1);
+                if (f.params[i].ref) reference(n.args[i],depth+1);
+                else emit(n.args[i],depth+1);
             }
             ch(')');
             break;
@@ -366,6 +606,20 @@ struct Parser {
         if (!ok() || depth>=MaxDepth || ++budget>4096) { fail("constexpr evaluation limit"); return 0; }
         const Node& n=nodes[x];
         if (n.op==Literal) return n.value;
+        if (n.op==Convert) {
+            unsigned src=nodes[n.left].type;
+            if (!numeric(src) || !numeric(n.type)) { fail("pointer constant unsupported"); return 0; }
+            double v=numberValue(src,evaluate(n.left,env,depth+1));
+            if (n.type==Bool) return v!=0;
+            if (floating(n.type)) return fpBits(n.type,v);
+            if (floating(src)) {
+                v=trunc(v);
+                if (n.type==UInt ? (v<0 || v>UINT32_MAX) : (v<INT32_MIN || v>INT32_MAX)) {
+                    fail("constexpr conversion out of range"); return 0;
+                }
+            }
+            return unsigned((long long)v);
+        }
         if (n.op==Local && env && n.value<Args) return env[n.value];
         if (n.op==Call && funcs[n.value].constant) {
             const Function& f=funcs[n.value];
@@ -384,7 +638,7 @@ struct Parser {
         if (n.op==Not) return left==0;
         if (n.op==Negate) {
             if (floating(lt)) return fpBits(lt,-left);
-            if (lhs==0x80000000u) fail("constexpr overflow");
+            if (lt==Int && lhs==0x80000000u) fail("constexpr overflow");
             return 0u-unsigned(lhs);
         }
         unsigned op=ts.d_kind[n.value-1];
@@ -396,7 +650,7 @@ struct Parser {
             double right=numberValue(rt,rhs);
             if (lt!=Double && rt!=Double) { left=float(left); right=float(right); }
             if (op==TK_SLASH && right==0) { fail("invalid constexpr division"); return 0; }
-            if (n.type==Int) return op==TK_LT?left<right:op==TK_LE?left<=right:op==TK_GT?left>right:
+            if (n.type==Bool) return op==TK_LT?left<right:op==TK_LE?left<=right:op==TK_GT?left>right:
                 op==TK_GE?left>=right:op==TK_EQ?left==right:left!=right;
             return fpBits(n.type,op==TK_PLUS?left+right:op==TK_MINUS?left-right:
                           op==TK_STAR?left*right:left/right);
@@ -423,40 +677,127 @@ struct Parser {
         need(TK_ASSIGN,"expected constexpr initializer");
         unsigned x=expression();
         need(TK_SEMI,"expected ';'");
-        if (nodes[x].type!=type) fail("constexpr type mismatch");
+        x=convert(type,x);
         budget=0;
         uint64_t value=evaluate(x);
         constants[nconstant++]={ns,id,type,value};
     }
+    __device__ unsigned bound(bool optional) {
+        if (optional && take(TK_RBRACK)) return 0;
+        unsigned x=expression();
+        if (!integral(nodes[x].type)) fail("expected integral array bound");
+        budget=0;
+        uint64_t n=evaluate(x);
+        if (!n || n>65536) fail("array bound out of range");
+        need(TK_RBRACK,"expected ']' after array bound");
+        return unsigned(n);
+    }
+    __device__ void initializer(unsigned t,bool global) {
+        unsigned x=convert(t,expression());
+        if (global) {
+            budget=0;
+            uint64_t bits=evaluate(x);
+            x=node(Literal,t,bits);
+        }
+        emit(x);
+    }
+    __device__ void aggregateInit(unsigned t,bool global) {
+        need(TK_LBRACE,"expected aggregate initializer");
+        ch('{');
+        const Aggregate& r=records[t-Record];
+        unsigned i=0;
+        while (ok() && kind()!=TK_RBRACE) {
+            if (i==r.count) { fail("too many field initializers"); return; }
+            if (i) ch(',');
+            initializer(r.fields[i++].type,global);
+            if (!take(TK_COMMA)) break;
+        }
+        if (!i) ch('0');
+        need(TK_RBRACE,"expected end of aggregate initializer"); ch('}');
+    }
+    __device__ unsigned elements(unsigned type,unsigned limit,bool global) {
+        need(TK_LBRACE,"expected array initializer list");
+        ch('{');
+        unsigned n=0;
+        while (ok() && kind()!=TK_RBRACE) {
+            if (n==limit) { fail("too many array elements"); break; }
+            if (n++) ch(',');
+            if (record(type)) aggregateInit(type,global);
+            else initializer(type,global);
+            if (!take(TK_COMMA)) break;
+        }
+        need(TK_RBRACE,"expected end of array initializer");
+        if (!n) ch('0');
+        ch('}');
+        return n;
+    }
+    __device__ void array(unsigned t,unsigned id,bool ro,bool global=false) {
+        unsigned count=bound(true);
+        unsigned width=take(TK_LBRACK)?bound(false):0;
+        unsigned limit=65536u/(width?width:1);
+        if (count>limit) { fail("array exceeds element limit"); return; }
+        // Backpatch an inferred outer bound after the list has been parsed.
+        ch('['); unsigned patch=result.size; text("     ]");
+        if (width) { ch('['); num(width); ch(']'); }
+        bool init=take(TK_ASSIGN);
+        if (init || kind()==TK_LBRACE) {
+            ch('=');
+            unsigned actual=0;
+            if (!width) actual=elements(t,count?count:limit,global);
+            else {
+                need(TK_LBRACE,"expected matrix initializer");
+                ch('{');
+                while (ok() && kind()!=TK_RBRACE) {
+                    if (actual==(count?count:limit)) { fail("too many array rows"); return; }
+                    if (actual++) ch(',');
+                    elements(t,width,global);
+                    if (!take(TK_COMMA)) break;
+                }
+                need(TK_RBRACE,"expected end of matrix initializer");
+                if (!actual) text("{0}");
+                ch('}');
+            }
+            if (!count) count=actual;
+        } else if (ro) fail("const array requires initialization");
+        if (!count || !ok()) { fail("cannot infer array bound"); return; }
+        unsigned end=result.size;
+        result.size=patch; num(count); result.size=end;
+        Var v{id,ptr(t,ro,width),false,true,count};
+        if (global) {
+            scopes[nglobal]=ns;
+            globals[nglobal++]=v;
+        } else bind(v);
+    }
     __device__ void simple() {
         bool ce=match("constexpr"), ro=take(TK_CONST);
         unsigned t=scalar();
-        if (!t) t=lookupRecord();
+        bool isVoid=!t && take(TK_VOID);
+        if (!t && !isVoid) t=lookupRecord();
+        if (t || isVoid) t=stars(t,ro);
         if (t) {
             bool ref=take(TK_AMP);
             unsigned id=ident();
             if (ce && !ref) { constant(t,id); ch(';'); return; }
-            if (ce || (ref && t>=Record)) { fail("unsupported reference type"); return; }
+            if (ce || (ref && !numeric(t))) { fail("unsupported reference type"); return; }
             typeText(t); if (ref) ch('*');
             ch('v'); num(nlocal);
-            if (t>=Record) {
+            if (take(TK_LBRACK)) {
+                if (ref) { fail("array of references"); return; }
+                array(t,id,ro);
+                need(TK_SEMI,"expected ';' after array"); text(";\n");
+                return;
+            }
+            if (record(t)) {
                 take(TK_ASSIGN);
-                need(TK_LBRACE,"expected aggregate initializer");
-                text("={");
-                const Aggregate& r=records[t-Record];
-                for (unsigned i=0;i<r.count && ok();++i) {
-                    if (i) { need(TK_COMMA,"missing field initializer"); ch(','); }
-                    unsigned a=expression();
-                    if (!assignable(r.fields[i].type,nodes[a].type)) fail("field type mismatch");
-                    emit(a);
-                }
-                need(TK_RBRACE,"expected '}'"); ch('}');
+                ch('='); aggregateInit(t,false);
             } else {
                 need(TK_ASSIGN,"expected initializer");
                 unsigned a=expression();
-                if (!assignable(t,nodes[a].type) || (ref && nodes[a].type!=t)) fail("initializer type mismatch");
-                if (ref && (!nodes[a].lvalue || (!ro && nodes[a].readonly))) fail("invalid reference binding");
-                ch('='); if (ref) ch('&'); emit(a);
+                if (ref && !ro && (nodes[a].type!=t || !nodes[a].lvalue || nodes[a].readonly))
+                    fail("invalid reference binding");
+                a=convert(t,a);
+                ch('=');
+                if (ref) reference(a,0); else emit(a);
             }
             bind({id,t,ref,ro});
         } else {
@@ -466,28 +807,33 @@ struct Parser {
         need(TK_SEMI,"expected ';' after statement"); text(";\n");
     }
     __device__ void update() {
-        unsigned prefix=0;
-        if (kind()==TK_INC || kind()==TK_DEC) prefix=++pos;
         unsigned a=expression();
         const Node& lhs=nodes[a];
         unsigned op=kind();
-        if (!prefix && lhs.op==Call && (op==TK_SEMI || op==TK_RPAREN)) { emit(a); return; }
-        if (!lhs.lvalue || lhs.readonly || !numeric(lhs.type)) {
+        if ((lhs.op==Call || lhs.op==Prefix || lhs.op==Postfix) &&
+            (op==TK_SEMI || op==TK_RPAREN)) { emit(a); return; }
+        if (!lhs.lvalue || lhs.readonly || (!numeric(lhs.type) && !pointer(lhs.type))) {
             fail("not a writable scalar"); return;
         }
-        if (prefix) { name(prefix); emit(a); return; }
+        if (op!=TK_ASSIGN && (lhs.type==Bool || (pointer(lhs.type) && !info(lhs.type).base))) {
+            fail("invalid scalar update"); return;
+        }
         emit(a);
-        if (op==TK_INC || op==TK_DEC) { name(++pos); return; }
         if (op<TK_ASSIGN || op>TK_SUB_ASSIGN) { fail("expected assignment or update"); return; }
         name(++pos);
         unsigned b=expression();
-        if (op==TK_MOD_ASSIGN && floating(lhs.type)) requireInteger("floating remainder unsupported");
-        if (!assignable(lhs.type,nodes[b].type)) fail("assignment type mismatch");
+        if (op==TK_ASSIGN) b=convert(lhs.type,b);
+        else if (pointer(lhs.type)) {
+            if ((op!=TK_ADD_ASSIGN && op!=TK_SUB_ASSIGN) || !integral(nodes[b].type))
+                fail("invalid pointer update");
+        } else if (!numeric(nodes[b].type)) fail("assignment type mismatch");
+        else if (op==TK_MOD_ASSIGN && (floating(lhs.type) || floating(nodes[b].type)))
+            requireInteger("floating remainder unsupported");
         emit(b);
     }
     __device__ void condition() {
         unsigned x=expression();
-        if (!numeric(nodes[x].type)) fail("expected scalar condition");
+        if (!scalarValue(nodes[x].type)) fail("expected scalar condition");
         emit(x);
     }
     __device__ void test() {
@@ -500,8 +846,7 @@ struct Parser {
         text("return ");
         if (f.type) {
             f.body=expression();
-            unsigned t=nodes[f.body].type;
-            if (!assignable(f.type,t) || (f.constant && t!=f.type)) fail("return type mismatch");
+            f.body=convert(f.type,f.body);
             emit(f.body);
         }
         need(TK_SEMI,"expected ';' after return"); text(";\n");
@@ -609,15 +954,28 @@ struct Parser {
         if ((ce && (!type || owner)) || (f.cLink && (owner || specialization))) fail("invalid function qualifiers");
         unsigned saved=nconstant;
         nlocal=0;
-        if (take(TK_VOID)) need(TK_RPAREN,"expected ')'");
+        if (kind()==TK_VOID && pos+1<ts.total_tokens && ts.d_kind[pos+1]==TK_RPAREN) pos+=2;
         else if (!take(TK_RPAREN)) {
             do {
                 if (f.count==Args) { fail("too many parameters"); return; }
                 bool ro=take(TK_CONST);
+                bool deduced=paramName && kind()==TK_IDENT && same(pos+1,paramName);
                 unsigned t=scalar();
+                bool isVoid=!t && take(TK_VOID);
+                if (!t && !isVoid) t=lookupRecord();
+                if (!t && !isVoid) { fail("expected parameter type"); return; }
+                t=stars(t,ro);
                 bool ref=take(TK_AMP);
-                if (!t || (ref && ce)) { fail("expected scalar parameter"); return; }
-                Var v{ident(),t,ref,ro};
+                unsigned nameId=ident();
+                if (take(TK_LBRACK)) {
+                    bound(true);
+                    unsigned width=take(TK_LBRACK)?bound(false):0;
+                    t=ptr(t,ro,width); ro=false;
+                }
+                if (!t || record(t) || (ref && (ce || pointer(t))) || (ce && pointer(t))) {
+                    fail("unsupported parameter type"); return;
+                }
+                Var v{nameId,t,ref,ro,0,deduced};
                 f.params[f.count++]=v;
                 bind(v);
             } while (take(TK_COMMA));
@@ -647,9 +1005,12 @@ struct Parser {
         if (owner) { typeText(owner); text("*self"); }
         for (unsigned i=0;i<f.count;++i) {
             if (i || owner) ch(',');
-            typeText(locals[i].type);
+            unsigned t=locals[i].type;
+            unsigned width=pointer(t)?info(t).width:0;
+            typeText(width?info(t).base:t);
             if (locals[i].ref) ch('*');
             ch('v'); num(i);
+            if (width) { text("[]["); num(width); ch(']'); }
         }
         if (!owner && !f.count) text("void");
         text("){\n");
@@ -679,9 +1040,11 @@ struct Parser {
         bool methods=false;
         while (ok() && !take(TK_RBRACE)) {
             if (match("public")) { need(TK_COLON,"expected public:"); continue; }
+            bool ro=take(TK_CONST);
             bool isVoid=take(TK_VOID);
             unsigned t=isVoid?Void:scalar();
             if (!isVoid && !t) { fail("expected field or method"); return; }
+            t=stars(t,ro);
             unsigned field=ident();
             if (take(TK_LPAREN)) {
                 if (!methods) text("};\n");
@@ -693,7 +1056,7 @@ struct Parser {
                     if (same(r.fields[i].name,field)) fail("duplicate field");
                 need(TK_SEMI,"expected ';' after field");
                 typeText(t); ch('f'); num(r.count); text(";\n");
-                r.fields[r.count++]={field,t,false,false};
+                r.fields[r.count++]={field,t,false,ro};
             }
         }
         if (!r.count) fail("empty aggregates unsupported");
@@ -702,14 +1065,26 @@ struct Parser {
         owner=0;
     }
     __device__ void definition(bool cLink) {
+        bool internal=take(TK_STATIC);
         bool ce=match("constexpr");
-        unsigned t=Void;
-        if (!take(TK_VOID)) {
-            t=scalar();
-            if (!t) { fail("expected scalar or void definition"); return; }
-        }
+        bool ro=take(TK_CONST);
+        bool isVoid=take(TK_VOID);
+        unsigned t=isVoid?Void:scalar();
+        if (!t && !isVoid) t=lookupRecord();
+        if (!t && !isVoid) { fail("expected return type"); return; }
+        t=stars(t,ro);
         unsigned id=ident();
-        if (take(TK_LPAREN)) function(t,id,ce,cLink);
+        if (take(TK_LBRACK)) {
+            if (nglobal==Locals || !t || pointer(t) || cLink || specialization) {
+                fail("unsupported file-scope array"); return;
+            }
+            for (unsigned i=0;i<nglobal;++i)
+                if (same(scopes[i],ns) && same(globals[i].name,id)) fail("duplicate array");
+            text("static "); typeText(t); text("gcpp_A"); num(nglobal);
+            array(t,id,ce || ro,true);
+            need(TK_SEMI,"expected ';' after array"); text(";\n");
+        } else if (record(t) || (ce && pointer(t)) || internal) fail("unsupported return type");
+        else if (take(TK_LPAREN)) function(t,id,ce,cLink);
         else if (ce && !cLink && !specialization) constant(t,id);
         else fail("expected function definition");
     }

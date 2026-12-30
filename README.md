@@ -111,36 +111,71 @@ int main() {
 }
 ```
 
-- Define names before use. One namespace level, `int`, `unsigned`, `float`,
-  `double`, `void` results, initialized locals, scalar lvalue references and
-  overloaded functions are supported. Calls require exact scalar types. Use
-  `1.0f` for a float and `1.0` for a double. Mixed floating arithmetic and
-  assignment to floating destinations are supported. Use matching types for
-  integer operands, conditional branches and reference bindings.
+- Define names before use. One namespace level, `bool`, `int`, `unsigned`,
+  `float`, `double`, `void` results, initialized locals and overloads are
+  supported. Numeric conversions apply to initialization, assignments, calls,
+  arithmetic, conditional expressions and returns. Overload selection compares
+  each argument, preferring exact matches, then promotions, then conversions.
+  Ties with no unique best candidate are rejected. Mutable scalar references
+  require an exact writable lvalue. A const reference can bind a converted value.
+- Typed pointers support `&`, `*`, `[]`, `->`, `nullptr`, pointer offsets,
+  differences, comparisons and prefix/postfix updates. Keep pointee qualifiers
+  when passing addresses. Use `void*` to hold an object address without dereferencing
+  it. Declarators allow up to four stars. Function pointers and arbitrary nested
+  declarators are outside the subset.
+- One- and two-dimensional fixed arrays work at file and block scope. The outer
+  bound can be inferred from a brace list. Use nested lists for matrix rows.
+  Arrays decay to pointers for calls. A matrix parameter such as `int a[][3]`
+  requires matching column counts. `sizeof` retains the extent of an actual
+  array. The initial subset represents sizes as 32-bit unsigned values and
+  pointer differences as 32-bit signed values. Array dimensions must be
+  constant with at most 65536 elements in total. The caller is responsible
+  for bounds and pointer lifetime. File-scope arrays have internal linkage.
+  See [the memory and conversion sample](tests/cpp_memory.cpp).
 - Control flow includes scoped blocks, `if/else`, `for`, `while`, `do/while`,
   `switch` with integer constant cases, `break`, `continue` and early returns.
   Put case-local declarations in braces. Non-void functions need a return on
   all paths. Use a final return when the compiler cannot prove this for a loop
   or switch. Conditions support `!`, short-circuit `&&` and `||`, comparisons
-  and `?:`. Use `++`, `--` and compound arithmetic assignments as statements
-  or loop updates. See [the floating-point and loop sample](tests/cpp_flow.cpp).
-- Use public `struct` or `class` aggregates with scalar fields before inline
+  and `?:`. Compound arithmetic assignments work as statements or loop updates.
+  See [the floating-point and loop sample](tests/cpp_flow.cpp).
+- Use public `struct` or `class` aggregates with scalar or pointer fields before inline
   methods. Initialize all fields in order with braces. Methods receive an
   implicit object pointer. Const methods cannot modify fields.
 - Scalar `constexpr` variables are evaluated on the GPU. Floating constants
   must be finite. A `constexpr` function takes value parameters and has one
-  return expression of the declared type. Single-type function templates are
-  instantiated eagerly for the four scalar types. Floating specializations
+  return expression. Single-type function templates are instantiated eagerly
+  for int, unsigned, float and double. Floating specializations
   that need integer remainder are omitted. Calls can specify a type explicitly.
 - `main` and `extern "C"` keep their link names. Other functions use private
   `gcpp_` spelling for namespace, owner, name, specialization and parameter
   types. Use C linkage for MSVC interop. Native C++ ABI compatibility, standard
-  library headers, constructors, inheritance, exceptions, pointers, `long double`,
+  library headers, constructors, inheritance, exceptions, `long double`,
   range-based loops and general C++ syntax are outside this initial subset.
 - Per input limits include 128 function definitions after specialization,
   8 parameters per function, 64 local names, 32 aggregates of up to 16 fields,
-  4095 expression nodes, 128 active case labels, depth 16 and 256 KiB of lowered text. Errors report
+  4095 expression nodes, 128 derived pointer types, 128 active case labels,
+  depth 16 and 256 KiB of lowered text. Errors report
   preprocessed token positions. See [the interop sample](tests/cpp_subset.cpp).
+
+For a complete example using mixed array types, an integer-to-double conversion
+and pointer increments, save this as `ptr_demo.cpp` and build it with
+`gpucc ptr_demo.cpp -o ptr_demo.exe` in the Windows developer shell. It exits with 42.
+
+```cpp
+double dot(const double* x, const int* y, int n) {
+    double sum = 0;
+    for (int i=0; i<n; ++i) sum += *x++ * *y++;
+    return sum;
+}
+double plus_one(const double& x) { return x + 1; }
+int main() {
+    double x[] = {2.0, 3.0, 4.0};
+    int y[3] = {1, 3, 6};
+    const double& delta = 6;
+    return dot(x, y, 3) + plus_one(2) + delta - 2;
+}
+```
 
 ## CUDA device code to PTX
 
@@ -271,7 +306,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
 - [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
 - [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [x] **Initial C++ subset**. GPU lowering, aggregate methods, references, numeric overloads, constexpr, function templates and control flow
+- [x] **Initial C++ subset**. GPU lowering, aggregate methods, references, numeric conversions, pointers, arrays, constexpr, function templates and control flow
 
 ---
 
