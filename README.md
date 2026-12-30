@@ -102,7 +102,7 @@ The GPU indexes definitions and emits PTX 8.7 for each function in parallel. `pt
 - Values use 32-bit `int`, `unsigned` or `float`. Use an `f` suffix on floating literals. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
 - Expressions support arithmetic and comparisons. Statements include initialized locals, assignment, `if/else`, return and integer `for` loops with `++` or `+=` updates. Built-ins expose all three axes of threadIdx, blockIdx, blockDim and gridDim.
 - Use `extern __shared__ int tile[];` for per-block dynamic storage. Unsized `int`, `unsigned` and `float` arrays share one 4-byte-aligned base. The caller must allocate enough bytes for **all** accessed indices.
-- A void host wrapper can contain a sequence of `kernel<<<grid, block[, bytes[, stream]]>>>(args);` calls to earlier definitions. Pass named arguments and one-dimensional integral launch sizes. Use `sizeof(int)`, `sizeof(unsigned)` or `sizeof(float)` to calculate byte counts. Use `cudaStream_t` or `CUstream` parameters for streams, or zero for the default stream. Plain PTX retains launches as comments.
+- A void host wrapper can contain a sequence of `kernel<<<grid, block[, bytes[, stream]]>>>(args);` calls to earlier definitions. Pass named arguments. Grid and block sizes accept scalars, `dim3(x[, y[, z]])` expressions, named `dim3` parameters and local constructor declarations. Missing axes default to one. Read `.x`, `.y` and `.z` in launch arithmetic. Use `sizeof(int)`, `sizeof(unsigned)` or `sizeof(float)` to calculate byte counts. Use `cudaStream_t` or `CUstream` parameters for streams, or zero for the default stream. Plain PTX retains launches as comments.
 - Limits per input are 64 definitions and 16 named parameters per definition. Each function has 64 live names, 512 virtual register indices and 64 KiB of generated text before embedding. Diagnostics refer to preprocessed token positions. CUDA runtime headers, general C++ and device-side launches are outside this subset.
 
 ### Generated Driver API launches
@@ -126,7 +126,32 @@ if (status == CUDA_SUCCESS) {
 
 `launch_<wrapper>` takes the module and original parameters in order. `invoke_<kernel>(module, grid, block, bytes, stream, ...)` works even without a wrapper. Launches are asynchronous. Check `CUresult` and synchronize all submitted work before releasing resources, including earlier calls if a later launch fails.
 
-Launch arithmetic uses checked signed 32-bit values, including intermediates. Division by zero, invalid dimensions, blocks over 1024 threads and combined static plus dynamic storage over 48 KiB return `CUDA_ERROR_INVALID_VALUE`. Dynamic arrays require an explicit byte count of at least four. The driver may impose tighter limits. See [the integration test](tests/ptx_driver.cpp) for context setup and result checks.
+For example, this wrapper launches the sample coordinate kernel over a 16 by 16 region.
+
+```cuda
+void plane(unsigned* output, int width) {
+    const dim3 block(width, 4);
+    dim3 grid((16 + block.x - 1) / block.x, 16 / block.y);
+    coordinates<<<grid, block>>>(output);
+}
+```
+
+Use a positive width that divides 16 for this unguarded kernel. In generated C++,
+`gpucc_generated::Shape` represents a source `dim3`. For example,
+`gpucc_generated::launch_cube(module, out, {2,2,2})` launches the sample 3D kernel.
+Scalar dimensions still work. Launch arithmetic uses checked signed 32-bit values.
+Division by zero, nonpositive axes, grid y/z over 65535, block z over 64 and blocks
+over 1024 threads return `CUDA_ERROR_INVALID_VALUE`. The driver may impose tighter limits.
+
+Static shared arrays remain limited to 48 KiB per block. Dynamic arrays require
+an explicit byte count of at least four. When a request exceeds the function's
+current dynamic limit, the generated launcher queries the current device's opt-in
+limit and subtracts the function's actual static allocation. If the request fits,
+it sets `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` to that ceiling for the
+loaded function. This setting persists, while each launch reserves only its requested
+bytes. Oversized requests fail without launching. Plain PTX users must configure
+the attribute in their own driver code. See [the integration test](tests/ptx_driver.cpp)
+for context setup and result checks.
 
 ## How It Works
 

@@ -67,6 +67,44 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, int sm, bool emitHost, CompiledObjRe
             if (++col==24) { cpp+='\n'; col=0; }
         }
         cpp+="0};\ninline CUresult load(CUmodule* module) { return cuModuleLoadData(module,ptx); }\n";
+        cpp+=R"host(
+struct Shape {
+    long long x,y,z;
+    constexpr Shape(long long x_, long long y_=1, long long z_=1) : x(x_),y(y_),z(z_) {}
+};
+
+inline CUresult dispatch(CUfunction kernel, Shape grid, Shape block, long long bytes,
+                         CUstream stream, void** args) {
+    if (grid.x<1 || grid.x>2147483647LL || grid.y<1 || grid.y>65535 ||
+        grid.z<1 || grid.z>65535 || block.x<1 || block.x>1024 ||
+        block.y<1 || block.y>1024 || block.z<1 || block.z>64 ||
+        block.x*block.y*block.z>1024 || bytes<0 || bytes>2147483647LL)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (bytes) {
+        int current;
+        CUresult status=cuFuncGetAttribute(&current,CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,kernel);
+        if (status!=CUDA_SUCCESS) return status;
+        if (bytes>current) {
+            CUdevice device;
+            status=cuCtxGetDevice(&device);
+            if (status!=CUDA_SUCCESS) return status;
+            int limit, fixed;
+            status=cuDeviceGetAttribute(&limit,CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,device);
+            if (status!=CUDA_SUCCESS) return status;
+            status=cuFuncGetAttribute(&fixed,CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,kernel);
+            if (status!=CUDA_SUCCESS) return status;
+            if (bytes>limit-fixed) return CUDA_ERROR_INVALID_VALUE;
+            // Choose the same ceiling for concurrent callers. The launch itself
+            // reserves only the requested byte count.
+            status=cuFuncSetAttribute(kernel,CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,limit-fixed);
+            if (status!=CUDA_SUCCESS) return status;
+        }
+    }
+    return cuLaunchKernel(kernel,unsigned(grid.x),unsigned(grid.y),unsigned(grid.z),
+                          unsigned(block.x),unsigned(block.y),unsigned(block.z),
+                          unsigned(bytes),stream,args,nullptr);
+}
+)host";
         header=cpp+wrappers+"} // namespace gpucc_generated\n";
     }
     auto& bytes=output.elf_buf;

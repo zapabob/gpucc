@@ -110,21 +110,54 @@ int main(int argc, char** argv) {
     }
     if (launch_reverse_async(module,out,x,size,0,stream)!=CUDA_ERROR_INVALID_VALUE ||
         launch_round_trip(module,x,y,0)!=CUDA_ERROR_INVALID_VALUE ||
-        launch_round_trip(module,x,y,49153)!=CUDA_ERROR_INVALID_VALUE ||
-        invoke_reverse_blocks(module,4,64,49152,stream,x,out)!=CUDA_ERROR_INVALID_VALUE) return 1;
+        launch_round_trip(module,x,y,-1)!=CUDA_ERROR_INVALID_VALUE) return 1;
     DRIVER(launch_round_trip(module,x,y,256));
     DRIVER(cuCtxSynchronize());
     verify(x,input,"ordered launches");
     for (int i=0;i<size;++i) reversed[i]=input[i/64*64+63-i%64];
     verify(y,reversed,"intermediate result");
+    int limit, fixed;
+    CUfunction largeFn;
+    DRIVER(cuDeviceGetAttribute(&limit,CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,device));
+    DRIVER(cuModuleGetFunction(&largeFn,module,"large_tile"));
+    DRIVER(cuFuncGetAttribute(&fixed,CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,largeFn));
+    std::printf("sm_%d opt-in %d bytes, static %d bytes\n",target,limit,fixed);
+    if (fixed<256 || limit-fixed<65536) return 1;
+    if (invoke_large_tile(module,1,64,limit-fixed+1,stream,out,16384)!=CUDA_ERROR_INVALID_VALUE) return 1;
+    std::vector<int> tail(64);
+    for (int i=0;i<64;++i) tail[i]=10+4*(63-i);
+    DRIVER(launch_large(module,out,16384));
+    DRIVER(cuCtxSynchronize());
+    verify(out,tail,"64 KiB dynamic tail plus static");
+    for (int bytes : {limit-fixed,49152,4096}) {
+        DRIVER(cuMemsetD32Async(out,0,64,stream));
+        DRIVER(invoke_large_tile(module,1,64,bytes,stream,out,bytes/4));
+        DRIVER(cuStreamSynchronize(stream));
+        verify(out,tail,"mixed shared memory");
+    }
     DRIVER(cuStreamDestroy(stream));
 #endif
 
     std::vector<unsigned> xy(size);
     for (int i=0; i<size; ++i) xy[i]=(i/16)*100+i%16+target*10;
+#ifdef GPUCC_HEADER
+    DRIVER(launch_plane(module,out,8));
+    DRIVER(cuCtxSynchronize());
+#else
     void* coords[]={&out};
     run(module,"coordinates",2,4,8,4,coords);
+#endif
     verify(out,xy,"2D coordinates");
+#ifdef GPUCC_HEADER
+    DRIVER(launch_cube(module,out,{2,2,2}));
+    DRIVER(cuCtxSynchronize());
+    for (int i=0;i<size;++i) xy[i]=(i/64)*10000+(i/8%8)*100+i%8;
+    verify(out,xy,"3D coordinates");
+    if (launch_cube(module,out,{2,0,2})!=CUDA_ERROR_INVALID_VALUE ||
+        launch_cube(module,out,{1,1,65536})!=CUDA_ERROR_INVALID_VALUE ||
+        invoke_volume(module,1,{32,32,2},0,nullptr,out)!=CUDA_ERROR_INVALID_VALUE ||
+        invoke_volume(module,1,{1,1,65},0,nullptr,out)!=CUDA_ERROR_INVALID_VALUE) return 1;
+#endif
     DRIVER(cuMemFree(out));
     DRIVER(cuMemFree(y));
     DRIVER(cuMemFree(x));

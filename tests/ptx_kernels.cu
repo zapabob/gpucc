@@ -54,3 +54,36 @@ void round_trip(int* data, int* scratch, int bytes) {
     dynamic_reverse<<<4, WIDTH, bytes>>>(data, scratch);
     reverse_blocks<<<4, WIDTH>>>(scratch, data);
 }
+
+void plane(unsigned* output, int width) {
+    const dim3 block(width, 4);
+    dim3 grid((16 + block.x - 1) / block.x, 16 / block.y);
+    coordinates<<<grid, block>>>(output);
+}
+
+__global__ void volume(unsigned* output) {
+    unsigned x = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned y = blockIdx.y * blockDim.y + threadIdx.y;
+    unsigned z = blockIdx.z * blockDim.z + threadIdx.z;
+    unsigned width = gridDim.x * blockDim.x;
+    unsigned height = gridDim.y * blockDim.y;
+    output[(z * height + y) * width + x] = z * 10000 + y * 100 + x;
+}
+
+void cube(unsigned* output, dim3 grid) {
+    volume<<<grid, dim3(4, 4, 2)>>>(output);
+}
+
+__global__ void large_tile(int* out, int words) {
+    __shared__ int fixed[64];
+    extern __shared__ int tile[];
+    int lane = threadIdx.x;
+    fixed[lane] = lane + 10;
+    tile[words - 64 + lane] = lane * 3;
+    __syncthreads();
+    out[lane] = fixed[63 - lane] + tile[words - 1 - lane];
+}
+
+void large(int* out, int words) {
+    large_tile<<<1, 64, 65536>>>(out, words);
+}

@@ -6,7 +6,7 @@
 namespace gpucc_ptx {
 constexpr unsigned MaxFunctions = 64, MaxArgs = 16, MaxVars = 64;
 constexpr unsigned SliceBytes = 65536, MaxRegisters = 512;
-enum Type : unsigned char { Void, Int, UInt, Float, Stream };
+enum Type : unsigned char { Void, Int, UInt, Float, Stream, Dim };
 enum Space : unsigned char { Scalar, Global, Shared };
 enum Role : unsigned char { Kernel, Helper, Launcher };
 
@@ -85,7 +85,7 @@ struct Cursor {
     __device__ Decl parameter() {
         Decl d{};
         d.readonly = take(TK_CONST);
-        d.type = (match("cudaStream_t") || match("CUstream")) ? Stream : type();
+        d.type = (match("cudaStream_t") || match("CUstream")) ? Stream : match("dim3") ? Dim : type();
         if (take(TK_CONST)) d.readonly = true;
         if (take(TK_STAR)) {
             d.space = Global;
@@ -113,6 +113,7 @@ struct Cursor {
                 if (f.argc == MaxArgs) { fail("too many parameters"); return; }
                 Decl d = parameter();
                 if (!ok()) return;
+                if (d.type==Dim && (f.role!=Launcher || d.space!=Scalar)) fail("expected host dim3 parameter");
                 if (d.type==Stream && (f.role!=Launcher || d.space!=Scalar)) fail("expected host stream handle");
                 if (f.role == Helper && d.space != Scalar) fail("helper parameters must be scalars");
                 for (unsigned i=0;i<f.argc;++i)
@@ -299,7 +300,18 @@ struct Emitter : Cursor {
         if (kind()==TK_FLOAT || kind()==TK_INT) return literal();
         unsigned id=identifier();
         if (!ok()) return {};
-        if (fn->role==Launcher && (kind()==TK_DOT || kind()==TK_LPAREN || kind()==TK_LBRACK)) {
+        if (fn->role==Launcher && take(TK_DOT)) {
+            auto* v=lookup(id);
+            if (!v || v->decl.type!=Dim) { fail("expected a dim3 value"); return {}; }
+            unsigned axis=identifier(), r=fresh();
+            if (!(word(axis,"x") || word(axis,"y") || word(axis,"z"))) {
+                fail("expected dim3 component x, y or z");
+                return {};
+            }
+            hostLet(r); ch('a'); number(v->reg); ch('.'); name(axis);
+            return hostEnd(r);
+        }
+        if (fn->role==Launcher && (kind()==TK_LPAREN || kind()==TK_LBRACK)) {
             fail("expected scalar launch expression");
             return {};
         }
@@ -520,19 +532,18 @@ struct Emitter : Cursor {
     __device__ void hostSignature(bool kernel) {
         write("inline CUresult "); write(kernel ? "invoke_" : "launch_"); name(fn->name);
         write("(CUmodule module");
-        if (kernel) write(", long long grid, long long block, long long bytes, CUstream stream");
+        if (kernel) write(", Shape grid, Shape block, long long bytes, CUstream stream");
         for (unsigned i=0;i<fn->argc;++i) {
             const Decl& d=fn->args[i];
             write(d.space==Global ? ", CUdeviceptr" : d.type==Float ? ", float" :
-                  d.type==Stream ? ", CUstream" : d.type==UInt ? ", unsigned" : ", int");
+                  d.type==Dim ? ", Shape" : d.type==Stream ? ", CUstream" : d.type==UInt ? ", unsigned" : ", int");
             write(" a"); number(i);
         }
         write(") {\n");
     }
     __device__ void invoke() {
         hostSignature(true);
-        write("  if (!module || grid<1 || grid>2147483647LL || block<1 || block>1024 || bytes<");
-        number(fn->dynamic ? 4 : 0); write(" || bytes>"); number(49152-sharedBytes);
+        write("  if (!module || bytes<"); number(fn->dynamic ? 4 : 0);
         write(") return CUDA_ERROR_INVALID_VALUE;\n"
               "  CUfunction kernel;\n  CUresult status=cuModuleGetFunction(&kernel,module,\"");
         name(fn->name); write("\");\n  if (status!=CUDA_SUCCESS) return status;\n");
@@ -541,9 +552,49 @@ struct Emitter : Cursor {
             for (unsigned i=0;i<fn->argc;++i) { if (i) ch(','); write("&a"); number(i); }
             write("};\n");
         }
-        write("  return cuLaunchKernel(kernel,unsigned(grid),1,1,unsigned(block),1,1,"
-              "unsigned(bytes),stream,");
-        write(fn->argc ? "args" : "nullptr"); write(",nullptr);\n}\n");
+        write("  return dispatch(kernel,grid,block,bytes,stream,");
+        write(fn->argc ? "args" : "nullptr"); write(");\n}\n");
+    }
+    // Local shapes use the same numbered names as parameters. Reserve two
+    // extra names in each launch scope for inline grid and block expressions.
+    __device__ void shape(unsigned index, bool local=false) {
+        bool ctor=local || match("dim3");
+        if (ctor) require(TK_LPAREN,"expected '(' for dim3");
+        if (!ctor && kind()==TK_IDENT) {
+            auto* v=lookup(pos);
+            if (!v) return;
+            if (v->decl.type==Dim && (pos+1>=end || ts.d_kind[pos+1]!=TK_DOT)) {
+                ++pos;
+                write("    Shape a"); number(index); write(" = a"); number(v->reg); finish();
+                return;
+            }
+        }
+        unsigned axis[3], count=0;
+        do {
+            unsigned first=pos;
+            axis[count]=expression(0,0).reg;
+            if (!ok()) return;
+            if (pos==first+1 && ts.d_kind[first]==TK_INT) {
+                uint64_t n=ts.d_val[first];
+                unsigned maxAxis=local ? INT32_MAX : index==MaxVars ?
+                    (count ? 65535u : INT32_MAX) : (count==2 ? 64u : 1024u);
+                if (!n || n>maxAxis) fail("invalid launch dimension");
+            }
+            ++count;
+        } while (ctor && count<3 && take(TK_COMMA));
+        if (ctor) require(TK_RPAREN,"expected one to three dim3 components");
+        write("    Shape a"); number(index); ch('(');
+        for (unsigned i=0;i<count;++i) { if (i) ch(','); temp(axis[i]); }
+        write(");\n");
+    }
+    __device__ void localShape() {
+        unsigned before=used;
+        unsigned id=identifier();
+        if (!ok()) return;
+        shape(nvars,true);
+        require(TK_SEMI,"expected ';' after dim3");
+        bind({id,Dim,Scalar,true},nvars);
+        if (!emitHost) used=before;
     }
     __device__ void launch() {
         unsigned start=pos, before=used;
@@ -552,24 +603,19 @@ struct Emitter : Cursor {
         const auto* kernel=find(id,Kernel);
         if (!kernel) return;
         require(TK_SHL,"expected '<<<'"); require(TK_LT,"expected '<<<'");
+        unsigned outerReg=nextReg;
         nextReg=0;
         write("  {\n");
-        unsigned dims[3]={}, stream=MaxArgs;
-        for (unsigned i=0;i<2 && ok();++i) {
-            if (i) require(TK_COMMA,"expected grid and block sizes");
-            unsigned first=pos;
-            dims[i]=expression(0,0).reg;
-            if (pos==first+1 && ts.d_kind[first]==TK_INT) {
-                uint64_t n=ts.d_val[first];
-                if (!n || n>(i ? 1024u : 2147483647u)) fail("invalid launch dimension");
-            }
-        }
+        unsigned byteReg=0, stream=MaxArgs;
+        shape(MaxVars);
+        require(TK_COMMA,"expected grid and block sizes");
+        if (ok()) shape(MaxVars+1);
         bool bytes=take(TK_COMMA);
         if (bytes) {
             unsigned first=pos;
-            dims[2]=expression(0,0).reg;
+            byteReg=expression(0,0).reg;
             if (pos==first+1 && ts.d_kind[first]==TK_INT &&
-                (ts.d_val[first]>49152 || (kernel->dynamic && ts.d_val[first]<4)))
+                (ts.d_val[first]>INT32_MAX || (kernel->dynamic && ts.d_val[first]<4)))
                 fail("invalid dynamic shared memory size");
             if (take(TK_COMMA)) {
                 if (kind()==TK_INT && ts.d_val[pos]==0) ++pos;
@@ -583,8 +629,8 @@ struct Emitter : Cursor {
         require(TK_SHR,"expected '>>>'"); require(TK_GT,"expected '>>>'");
         require(TK_LPAREN,"expected launch arguments");
         write("    CUresult status=invoke_"); name(id); write("(module,");
-        temp(dims[0]); ch(','); temp(dims[1]); ch(',');
-        if (bytes) temp(dims[2]); else ch('0');
+        ch('a'); number(MaxVars); write(",a"); number(MaxVars+1); ch(',');
+        if (bytes) temp(byteReg); else ch('0');
         if (stream==MaxArgs) write(",nullptr"); else { write(",a"); number(stream); }
         for (unsigned i=0;i<kernel->argc && ok();++i) {
             if (i) require(TK_COMMA,"missing kernel argument");
@@ -598,6 +644,7 @@ struct Emitter : Cursor {
         require(TK_RPAREN,"wrong kernel argument count");
         require(TK_SEMI,"expected ';' after launch");
         write(");\n    if (status!=CUDA_SUCCESS) return status;\n  }\n");
+        nextReg=outerReg;
         if (!emitHost && ok()) {
             used=before;
             write("// host launch (metadata only): ");
@@ -610,8 +657,14 @@ struct Emitter : Cursor {
         if (fn->role==Launcher) {
             if (emitHost) hostSignature(false);
             for (unsigned i=0;i<fn->argc;++i) bind(fn->args[i],i);
-            if (pos==end) fail("empty host wrapper");
-            while (pos<end && ok()) launch();
+            bool launched=false;
+            while (pos<end && ok()) {
+                bool qualified=take(TK_CONST);
+                if (match("dim3")) localShape();
+                else if (qualified) fail("expected const dim3");
+                else { launch(); launched=true; }
+            }
+            if (!launched) fail("empty host wrapper");
             if (emitHost) write("  return CUDA_SUCCESS;\n}\n");
             return;
         }
