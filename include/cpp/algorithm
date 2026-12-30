@@ -1,1 +1,36 @@
-// gpucc supplies the supported <algorithm> operations during device lowering.
+#ifndef GPUCC_CPP_ALGORITHM
+#define GPUCC_CPP_ALGORITHM
+namespace std {
+template<class T> void replace(T* first, T* last, T old_value, T new_value) {
+    while (first!=last) {
+        if (*first==old_value) *first=new_value;
+        ++first;
+    }
+}
+template<class T> T* reverse_copy(const T* first, const T* last, T* out) {
+    while (first!=last) {
+        --last;
+        *out=*last;
+        ++out;
+    }
+    return out;
+}
+template<class T> bool equal(const T* first, const T* last, const T* other) {
+    while (first!=last) {
+        if (*first!=*other) return false;
+        ++first;
+        ++other;
+    }
+    return true;
+}
+template<class T> bool is_sorted(const T* first, const T* last) {
+    if (first==last) return true;
+    ++first;
+    while (first!=last) {
+        if (*first<*(first-1)) return false;
+        ++first;
+    }
+    return true;
+}
+}
+#endif

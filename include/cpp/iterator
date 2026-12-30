@@ -1,0 +1,13 @@
+#ifndef GPUCC_CPP_ITERATOR
+#define GPUCC_CPP_ITERATOR
+namespace std {
+template<class T> int distance(const T* first, const T* last) {
+    return last-first;
+}
+template<class T> T* next(T* it, int n) { return it+n; }
+template<class T> T* next(T* it) { return it+1; }
+template<class T> T* prev(T* it, int n) { return it-n; }
+template<class T> T* prev(T* it) { return it-1; }
+template<class T> void advance(T*& it, int n) { it=it+n; }
+}
+#endif

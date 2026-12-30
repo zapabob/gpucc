@@ -129,7 +129,7 @@
     __device__ void release() {
         bool array=take(TK_LBRACK);
         if (array) need(TK_RBRACK,"expected delete[]");
-        unsigned x=expression(6,0);
+        unsigned x=expression(UnaryPrec,0);
         unsigned t=nodes[x].type;
 
         if (t!=Null && (!pointer(t) || !info(t).base || nodes[x].extent))
@@ -256,7 +256,7 @@
         unsigned count=0;
         if (fixed) {
             need(TK_COMMA,"expected std::array extent");
-            unsigned a=expression(4);
+            unsigned a=expression(ShiftPrec);
             budget=0;
             if (!integral(nodes[a].type)) fail("array extent must be integral");
             count=unsigned(evaluate(a));

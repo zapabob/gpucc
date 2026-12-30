@@ -91,7 +91,7 @@ one C++ source. Failure in one path never starts the other.
 
 | Option | Translation | Typical use |
 | --- | --- | --- |
-| `--cxx-backend=gpu` (default) | GPU C++ subset and Arch D | GPU compilation, C linkage interop |
+| `--cxx-backend=gpu` (default) | GPU C++ subset and Arch D | Public multiple and virtual bases, scalar header templates, C linkage interop |
 | `--cxx-backend=host` | MSVC `cl.exe` on Windows or `c++` on Linux | Full installed STL, virtual and multiple inheritance, native C++ exceptions and templates |
 
 For the host backend, use an x64 MSVC developer shell on Windows or make
@@ -187,7 +187,7 @@ int main() {
 - `main` and `extern "C"` keep their link names. Other functions use private
   `gcpp_` spelling for namespace, owner, name, specialization and parameter
   types. Use C linkage for MSVC interop. Native C++ ABI compatibility,
-  multiple or virtual inheritance, native exception interoperability,
+  virtual method dispatch, native exception interoperability,
   `long double` and general C++ syntax are outside this subset.
 
 #### Heap allocation and standard library subset
@@ -202,9 +202,25 @@ failure aborts the program. See the exception rules for `at()` below. Counts are
 2,147,483,647. `<cstdlib>` supports `std::malloc`, `calloc`, `realloc` and
 `free` with explicit `static_cast<T*>` from `void*`.
 
-The headers in `include/cpp` mark built-in operations. The compiler does
-not parse a vendor STL or export its container ABI. See the
-[callback and library example](tests/cpp_library.cpp).
+The GPU frontend reads C++ definitions from included files using the same
+grammar as the source file. In addition to built-ins, the bundled headers
+provide the following functions as source code.
+
+- `<iterator>` provides distance, next, prev and advance for scalar pointer
+  iterators. The mutating advance takes a reference to a pointer.
+- `<numeric>` provides inner_product, partial_sum and adjacent_difference.
+- `<algorithm>` provides replace, reverse_copy, equal and is_sorted.
+- `<bit>` provides 32-bit unsigned popcount, bit_width, bit_floor, bit_ceil,
+  countl_zero, countl_one, countr_zero, countr_one, has_single_bit, rotl and
+  rotr. Use representable results for bit_ceil. The last three also work
+  in scalar constant expressions. Integral expressions support complement,
+  AND, OR, XOR and shifts. Constant shift counts must be in [0, 31].
+
+The range templates specialize for int, unsigned, float and double with
+matching element types. They use raw pointers and the default operation.
+The compiler does not implement arbitrary vendor headers, standard-library
+ABI compatibility or general iterator concepts. See the [header composition
+test](tests/cpp_ranges.cpp) and [callback example](tests/cpp_library.cpp).
 
 - Local `std::vector<T>` and `std::array<T,N>` support the numeric types
   above, brace lists, subscripting, `at`, `size`, `empty`, `data`, `front`,
@@ -249,10 +265,20 @@ Object arrays support `at` but not `fill`. Use `new T(args)` or
 expression as a complete initializer, assignment RHS or return expression.
 Use matching `delete` or `delete[]`. On construction failure the compiler
 destroys the completed prefix in reverse order and releases dynamic storage.
-The GPU path supports single public base chains declared before use.
-Base subobjects are initialized first and destroyed last, including when
-a derived constructor throws. A derived object can bind to a public base
-reference or pointer. Use inline `T(const T&)` and `T(T&&) noexcept` for
+Declare public bases before use. The GPU path supports multiple bases,
+including virtual diamonds. The most-derived constructor initializes shared
+virtual bases once before nonvirtual direct bases. Exception cleanup destroys
+completed bases in reverse order. Pointers, references and catch parameters
+adjust to the selected subobject. Use explicit qualification such as
+`obj.Left::value` to distinguish names. See [the diamond test](tests/cpp_diamond.cpp).
+
+The private layout reserves backing storage for virtual bases even in embedded
+intermediate objects. Only the complete object's virtual storage is live.
+The limit is eight nonvirtual direct plus distinct reachable virtual bases
+combined, and 1 MiB per record. Mixed direct and virtual occurrences of the
+same immediate base type are rejected. Avoid passing class layouts across
+toolchain boundaries. Supply explicit copy and move constructors for managed
+derived types. Use inline `T(const T&)` and `T(T&&) noexcept` for
 copy and move construction. A named rvalue reference is an lvalue inside
 its function. Use `std::move(x)` to select the move overload.
 

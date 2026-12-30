@@ -1,1 +1,42 @@
-// gpucc supplies the supported <numeric> operations during device lowering.
+#ifndef GPUCC_CPP_NUMERIC
+#define GPUCC_CPP_NUMERIC
+namespace std {
+template<class T> T inner_product(const T* first, const T* last, const T* other, T init) {
+    while (first!=last) {
+        init+=(*first)*(*other);
+        ++first;
+        ++other;
+    }
+    return init;
+}
+template<class T> T* partial_sum(const T* first, const T* last, T* out) {
+    if (first==last) return out;
+    T total=*first;
+    *out=total;
+    ++out;
+    ++first;
+    while (first!=last) {
+        total+=*first;
+        *out=total;
+        ++first;
+        ++out;
+    }
+    return out;
+}
+template<class T> T* adjacent_difference(const T* first, const T* last, T* out) {
+    if (first==last) return out;
+    T prior=*first;
+    *out=prior;
+    ++out;
+    ++first;
+    while (first!=last) {
+        T current=*first;
+        *out=current-prior;
+        prior=current;
+        ++first;
+        ++out;
+    }
+    return out;
+}
+}
+#endif

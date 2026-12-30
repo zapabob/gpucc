@@ -5,16 +5,17 @@
     __device__ void initializers(bool list) {
         unsigned values[Fields]={};
         const Aggregate& r=records[owner-Record];
-        bool explicitBase=false;
-        unsigned baseCall=0;
+        unsigned calls[Bases]={}, mask=0;
         if (list) do {
             unsigned id=ident(), i=0;
-            if (r.base && same(id,records[r.base-Record].name)) {
-                if (explicitBase) { fail("duplicate base initializer"); return; }
-                explicitBase=true;
+            unsigned j=0;
+            while (j<r.bases && !same(id,records[r.parent[j]-Record].name)) ++j;
+            if (j<r.bases) {
+                if (mask&(1u<<j)) { fail("duplicate base initializer"); return; }
+                mask|=1u<<j;
                 unsigned close=ctorClose();
                 if (close==TK_SEMI) { fail("expected base initializer"); return; }
-                baseCall=baseCtor(close);
+                calls[j]=baseCtor(j,close);
                 continue;
             }
             while (i<r.count && !same(id,r.fields[i].name)) ++i;
@@ -29,7 +30,7 @@
                 need(end,"expected end of initializer");
             }
         } while (take(TK_COMMA));
-        if (ok() && r.base) startBase(explicitBase?baseCall:baseCtor(TK_SEMI));
+        if (ok() && r.bases) startBases(calls,mask);
         // C++ initializes members in declaration order.
         for (unsigned i=0;i<r.count;++i) if (values[i]) {
             text("self->f"); num(i); ch('='); emit(values[i]); text(";\n");
@@ -78,7 +79,7 @@
                 payload(src); text(".object=0;");
             }
             cleanup(0);
-            if (f.ctor && baseReady) destroyBase();
+            if (f.ctor && baseReady) destroyBase(baseReady);
             if (f.cLink || f.dtor) text("abort();\n");
             text(f.type?"return 0;\n":"return;\n");
         }
@@ -124,7 +125,7 @@
             if (!prepare(x,result.size)) { emit(x); text(";\n"); }
             --nlocal;
         } else if (source) {
-            if (r.base) { fail("expected explicit derived copy or move constructor"); return; }
+            if (r.bases) { fail("expected explicit derived copy or move constructor"); return; }
             if (!nodes[source].lvalue) { fail("expected named exception object"); return; }
             // A subscript such as items[i++] must be evaluated just once.
             typeText(t); text("*gcpp_source"); num(obj); text("=&("); emit(source); text(");\n");
@@ -201,20 +202,26 @@
             text("const char* "); localName(nlocal); text("=(const char*)"); payload(id); text(".object;\n");
             bind({nameId,ptr(Char,true),false,true,0,false,false,Message});
         } else if (record(t)) {
+            typeText(t); text("*gcpp_caught"); num(id); ch('=');
+            for (unsigned p=Record;p<Record+nrecord;++p) if (derives(p,t)) {
+                payload(id); text(".tag=="); num(p); ch('?'); upName(p,t);
+                text("(("); typeText(p); text("*)"); payload(id); text(".object):");
+            }
+            ch('('); typeText(t); text("*)"); payload(id); text(".object;\n");
             typeText(t); if (ref) ch('*'); localName(nlocal);
-            if (ref) { text("=("); typeText(t); text("*)"); payload(id); text(".object;\n"); }
+            if (ref) { text("=gcpp_caught"); num(id); text(";\n"); }
             else {
                 text(";\n");
                 const Aggregate& r=records[t-Record];
                 if (r.copyCtor) {
                     const Function& copy=funcs[r.copyCtor-1];
                     if (copy.escaping) { fail("throwing exception parameter copy unsupported"); return; }
-                    symbol(copy); text("(&"); localName(nlocal); text(",("); typeText(t);
-                    text("*)"); payload(id); text(".object);\n");
-                } else if (r.moveCtor || r.base) fail("expected copyable exception parameter");
+                    symbol(copy); text("(&"); localName(nlocal);
+                    text(r.virtuals?",1,gcpp_caught":",gcpp_caught"); num(id); text(");\n");
+                } else if (r.moveCtor || r.bases) fail("expected copyable exception parameter");
                 else for (unsigned j=0;j<r.count;++j) {
-                    localName(nlocal); text(".f"); num(j); text("=(("); typeText(t); text("*)");
-                    payload(id); text(".object)->f"); num(j); text(";\n");
+                    localName(nlocal); text(".f"); num(j); text("=gcpp_caught"); num(id);
+                    text("->f"); num(j); text(";\n");
                 }
             }
             bind({nameId,t,ref,ro});

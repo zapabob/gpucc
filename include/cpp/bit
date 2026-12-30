@@ -1,0 +1,44 @@
+#ifndef GPUCC_CPP_BIT
+#define GPUCC_CPP_BIT
+// The GPU scalar model currently has one standard unsigned integer width.
+namespace std {
+inline constexpr bool has_single_bit(unsigned x) { return x!=0u && (x & (x-1u))==0u; }
+inline int popcount(unsigned x) {
+    int n=0;
+    while (x!=0u) {
+        x=x & (x-1u);
+        ++n;
+    }
+    return n;
+}
+inline int bit_width(unsigned x) {
+    int n=0;
+    while (x!=0u) {
+        x=x>>1;
+        ++n;
+    }
+    return n;
+}
+inline int countl_zero(unsigned x) { return 32-std::bit_width(x); }
+inline int countl_one(unsigned x) { return std::countl_zero(~x); }
+inline int countr_zero(unsigned x) {
+    if (x==0u) return 32;
+    return std::popcount((x & (0u-x))-1u);
+}
+inline int countr_one(unsigned x) { return std::countr_zero(~x); }
+inline unsigned bit_floor(unsigned x) {
+    if (x==0u) return 0u;
+    return 1u<<(std::bit_width(x)-1);
+}
+inline unsigned bit_ceil(unsigned x) {
+    if (x<=1u) return 1u;
+    return 1u<<std::bit_width(x-1u);
+}
+inline constexpr unsigned rotl(unsigned x, int s) {
+    return (x<<(s & 31)) | (x>>((32-(s & 31)) & 31));
+}
+inline constexpr unsigned rotr(unsigned x, int s) {
+    return (x>>(s & 31)) | (x<<((32-(s & 31)) & 31));
+}
+}
+#endif
