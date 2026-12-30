@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(gpucc LANGUAGES CXX CUDA)
-add_executable(gpucc src/frontend.cu src/arch_d.cu src/main.cu src/ptx.cu)
+add_executable(gpucc src/frontend.cu src/arch_d.cu src/main.cu src/ptx.cu src/cpp.cu)
 set_target_properties(gpucc PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
 if(NOT WIN32)
   target_sources(gpucc PRIVATE src/arch_abc.cu)
@@ -59,6 +59,8 @@ if(BUILD_TESTING)
     set_target_properties(coff_test PROPERTIES CUDA_STANDARD 17)
     target_compile_options(coff_test PRIVATE -Xcompiler=/utf-8)
     add_test(NAME coff_overflow COMMAND coff_test)
+    add_test(NAME cpp_subset COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_subset.cmake")
     add_test(NAME win64_abi COMMAND "${CMAKE_COMMAND}"
       "-Dcompiler=$<TARGET_FILE:gpucc>" "-Dzstd=${GPUCC_ZSTD_DIR}"
       "-Dsqlite=${GPUCC_SQLITE_DIR}"

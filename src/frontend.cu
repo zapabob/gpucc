@@ -1,4 +1,4 @@
-#include "compiler_api.hpp"
+#include "cpp_api.hpp"
 #include "gpu_preprocess.cuh"
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
@@ -64,4 +64,16 @@ void gpu_frontend_release_cache() {
     pp_release_cache();
     lex_release_cache();
     idx_release_cache();
+}
+
+// Lowered code contains no directives. Reuse the lexer and indexer without
+// expanding source macros a second time over compiler-generated names.
+void gpu_reindex_cpp(TokenStreamSoA& ts, TuDesc* tu, CompileProfile& profile) {
+    double dfa=0, tokens=0, index=0;
+    run_gpu_data_parallel_lexer(ts,tu,1,dfa,tokens);
+    run_gpu_structural_indexer(ts,tu,1,index);
+    profile.gpu_lex_dfa_ms+=dfa;
+    profile.gpu_lex_tok_ms+=tokens;
+    profile.gpu_struct_idx_ms+=index;
+    profile.total_tokens=ts.total_tokens;
 }

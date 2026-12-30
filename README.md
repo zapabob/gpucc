@@ -83,6 +83,56 @@ For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](
 
 ---
 
+## Experimental C++ subset
+
+Use a single `.cpp`, `.cc` or `.cxx` source with Arch D. The normal GPU
+preprocessor and lexer run first. A bounded, single-thread GPU pass resolves
+names and types and lowers definitions into the C subset in device memory.
+The GPU re-lexes that buffer and runs the existing structural index, IR and
+native object backend. No host C++ compiler is invoked to translate the input.
+
+```powershell
+.\build-win\gpucc.exe -c tests\cpp_subset.cpp -o build-win\subset.obj
+dumpbin /symbols build-win\subset.obj
+ctest --test-dir build-win -R cpp_subset -V
+```
+
+```cpp
+namespace math {
+    template<class T> T larger(T a, T b) { return a > b ? a : b; }
+    constexpr int square(int n) { return n * n; }
+}
+int main() {
+    constexpr int base = math::square(6);
+    int result = base;
+    int& alias = result;
+    alias += math::larger(3, 6);
+    return result;
+}
+```
+
+- Define names before use. One namespace level, integer function overloads,
+  `int`, `unsigned`, `void` results, named parameters, scalar lvalue references,
+  initialized locals, arithmetic, comparisons, conditional expressions, assignments,
+  calls and a final return are supported. Overload resolution requires exact
+  scalar types. Reference arguments must be lvalues.
+- Use public `struct` or `class` aggregates with integer fields before inline
+  methods. Initialize all fields in order with braces. Methods receive an
+  implicit object pointer. Const methods cannot modify fields.
+- Integer `constexpr` variables are evaluated on the GPU. A `constexpr` function
+  has value parameters and one return expression. Single-type function templates
+  are instantiated eagerly for both scalar types. Calls may specify the type
+  or select it by exact argument matching.
+- `main` and `extern "C"` keep their link names. Other functions use private
+  `gcpp_` spelling for namespace, owner, name, specialization and parameter
+  types. Use C linkage for MSVC interop. Native C++ ABI compatibility, standard
+  library headers, constructors, inheritance, exceptions, pointers, floating
+  point, loops and general C++ syntax are outside this initial subset.
+- Per input limits include 128 function definitions after specialization,
+  8 parameters per function, 64 local names, 32 aggregates of up to 16 fields,
+  4095 expression nodes, depth 16 and 256 KiB of lowered text. Errors report
+  preprocessed token positions. See [the interop sample](tests/cpp_subset.cpp).
+
 ## CUDA device code to PTX
 
 A single `.cu` input selects the experimental PTX backend. The default output is a sibling `.ptx` targeting SM 86. Select SM 120 explicitly for Blackwell. The compiler GPU and the PTX target can differ.
@@ -212,7 +262,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
 - [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
 - [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [ ] **C++ support**. Exploratory frontend/IR work for a practical C++ subset
+- [x] **Initial C++ subset**. GPU lowering, aggregate methods, references, integer overloads, constexpr and function templates
 
 ---
 

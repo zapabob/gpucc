@@ -3,7 +3,7 @@ NVCC := nvcc
 GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '.' | sed 's/^/sm_/' | grep -E '^sm_[0-9]+$$' || echo sm_75)
 NVCC_FLAGS := -O2 --ptxas-options=-O1 -arch=$(GPU_ARCH) -std=c++17
 
-OBJS := build/frontend.o build/arch_abc.o build/arch_d.o build/main.o build/ptx.o
+OBJS := build/frontend.o build/arch_abc.o build/arch_d.o build/main.o build/ptx.o build/cpp.o
 
 all: build/gpucc build/gpucc-client
 
@@ -13,7 +13,7 @@ build:
 build/gpucc-client: src/gpucc_client.c | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
-build/frontend.o: src/frontend.cu src/common.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh | build
+build/frontend.o: src/frontend.cu src/cpp_api.hpp src/common.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh | build
 	$(NVCC) -O3 --ptxas-options=-O3 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/arch_abc.o: src/arch_abc.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_elf.cuh | build
@@ -25,7 +25,10 @@ build/arch_d.o: src/arch_d.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_en
 build/ptx.o: src/ptx.cu src/gpu_ptx_emit.cuh src/ptx_api.hpp src/common.cuh src/compiler_api.hpp | build
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
-build/main.o: src/main.cu src/ptx_api.hpp src/common.cuh src/compiler_api.hpp src/host_vfs.hpp | build
+build/cpp.o: src/cpp.cu src/cpp_api.hpp src/gpu_cpp_lower.cuh src/common.cuh src/compiler_api.hpp | build
+	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
+
+build/main.o: src/main.cu src/cpp_api.hpp src/ptx_api.hpp src/common.cuh src/compiler_api.hpp src/host_vfs.hpp | build
 	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O1 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/gpucc: $(OBJS)

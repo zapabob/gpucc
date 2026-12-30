@@ -1,5 +1,6 @@
 #include "compiler_api.hpp"
 #include "ptx_api.hpp"
+#include "cpp_api.hpp"
 #include "host_vfs.hpp"
 #include <chrono>
 #include <filesystem>
@@ -67,6 +68,7 @@ struct CliOpts {
     uint32_t batch_size = 96;
     int ptx_sm = 0;
     bool emit_host = false;
+    bool cpp = false;
     bool profile = false;
     bool compile_only = false;
     bool nostdinc = false;
@@ -125,6 +127,7 @@ static void print_usage(FILE* fp) {
         "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
         "\n"
         "Common options:\n"
+        "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
         "  --ptx, -ptx            Emit device PTX for one .cu file (automatic for .cu)\n"
         "  -arch=sm_86|sm_120     Select PTX target (default sm_86)\n"
@@ -250,6 +253,20 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     }
     for (const auto& input : opt.inputs)
         if (has_suffix(input, ".cu") && !opt.ptx_sm) opt.ptx_sm = 86;
+    for (const auto& input : opt.inputs)
+        if (has_suffix(input,".cpp") || has_suffix(input,".cc") || has_suffix(input,".cxx")) opt.cpp=true;
+    if (opt.cpp) {
+        if (opt.inputs.size()!=1 || opt.ptx_sm || opt.arch!=ARCH_D_IR_PIPELINE) {
+            fprintf(stderr,"gpucc: C++ requires one source and Arch D\n");
+            return false;
+        }
+        std::error_code ec;
+        if (!opt.out_file.empty() && std::filesystem::equivalent(opt.inputs.front(),opt.out_file,ec)) {
+            fprintf(stderr,"gpucc: C++ output would overwrite input\n");
+            return false;
+        }
+        opt.defines.push_back("__cplusplus=201703L");
+    }
     if (opt.ptx_sm) {
         if (opt.inputs.size() != 1 || !has_suffix(opt.inputs.front(), ".cu") ||
             !opt.out_dir.empty() || !opt.emit_archive.empty() || !opt.link_inputs.empty() ||
@@ -836,7 +853,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     std::thread writer_thr;
     bool writer_err = false;
-    bool ptx_failed = false;
+    bool frontend_failed = false;
     double async_wait_ms = 0.0;
 
     TuDesc* d_tus = nullptr;
@@ -870,6 +887,11 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
         CompileProfile wp{};
         gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
+        if (opt.cpp && !gpu_lower_cpp(ts,d_tus,wp)) {
+            frontend_failed=true;
+            break;
+        }
+        const double cpp_lower_ms=wp.gpu_decl_pass_ms;
         auto tw_s2 = std::chrono::high_resolution_clock::now();
 
         CompiledObjResult obj_out;
@@ -893,7 +915,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
         if (opt.ptx_sm) {
             if (!gpu_emit_ptx(ts, opt.ptx_sm, opt.emit_host, obj_out, wp)) {
-                ptx_failed = true;
+                frontend_failed = true;
                 break;
             }
         } else switch (opt.arch) {
@@ -909,6 +931,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                                             (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id); break;
         }
+        if (opt.cpp) wp.gpu_decl_pass_ms+=cpp_lower_ms;
         auto tw_s3 = std::chrono::high_resolution_clock::now();
 
         double this_join_ms = 0.0;
@@ -1026,7 +1049,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     auto wall_t1 = std::chrono::high_resolution_clock::now();
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
 
-    if (opt.profile && !ptx_failed) {
+    if (opt.profile && !frontend_failed) {
         double gpu_total = pch_build_ms + tot.gpu_preprocess_ms + tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms +
                            tot.gpu_struct_idx_ms + tot.gpu_decl_pass_ms + tot.gpu_func_sort_ms +
                            tot.gpu_func_parse_ir_ms + tot.gpu_ir_opt_regalloc_ms +
@@ -1071,12 +1094,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (daemon) {
         // Release any non-cached local PCH; keep daemon->cached_pch, vfs_snap, VRAM pools, TokenStreamSoA, pinned buffers hot!
         if (local_pch_ctx.num_pchs > 0) gpu_release_multi_pch(local_pch_ctx);
-        return ptx_failed ? 1 : 0;
+        return frontend_failed ? 1 : 0;
     }
 
     // Fast teardown on cold start (skips ~100-170ms of CUDA context/pool teardown & C++ static destructors!)
     if (!getenv("GPUCC_CLEAN_EXIT")) {
-        _exit(ptx_failed ? 1 : 0);
+        _exit(frontend_failed ? 1 : 0);
     }
 
     join_bg_pin();
@@ -1093,7 +1116,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     gpu_arch_d_release_pool();
     gpu_frontend_release_cache();
     HostVfsBuilder::free_gpu(vfs);
-    return ptx_failed ? 1 : 0;
+    return frontend_failed ? 1 : 0;
 }
 
 // ============================================================
