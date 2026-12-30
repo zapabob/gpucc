@@ -35,3 +35,22 @@ __global__ void stride(float* out, const float* input, int n) {
 void launch(const float* x, const float* y, float* out, float gain, int n) {
     saxpy<<<(n + WIDTH - 1) / WIDTH, WIDTH>>>(x, y, out, gain, n);
 }
+
+__global__ void dynamic_reverse(const int* input, int* output) {
+    extern __shared__ int tile[];
+    extern __shared__ int alias[];
+    unsigned lane = threadIdx.x;
+    unsigned i = blockIdx.x * blockDim.x + lane;
+    tile[lane] = input[i];
+    __syncthreads();
+    output[i] = alias[blockDim.x - 1 - lane];
+}
+
+void reverse_async(int* output, const int* input, int n, int width, cudaStream_t stream) {
+    dynamic_reverse<<<n / width, width, width * sizeof(int), stream>>>(input, output);
+}
+
+void round_trip(int* data, int* scratch, int bytes) {
+    dynamic_reverse<<<4, WIDTH, bytes>>>(data, scratch);
+    reverse_blocks<<<4, WIDTH>>>(scratch, data);
+}

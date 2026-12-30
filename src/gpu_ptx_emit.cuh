@@ -1,12 +1,12 @@
 #pragma once
 #include "common.cuh"
 
-// Device-only CUDA subset. The first pass indexes complete definitions; the
+// CUDA subset. The first pass indexes complete definitions; the
 // second pass gives each function an independent register file and text slice.
 namespace gpucc_ptx {
 constexpr unsigned MaxFunctions = 64, MaxArgs = 16, MaxVars = 64;
 constexpr unsigned SliceBytes = 65536, MaxRegisters = 512;
-enum Type : unsigned char { Void, Int, UInt, Float };
+enum Type : unsigned char { Void, Int, UInt, Float, Stream };
 enum Space : unsigned char { Scalar, Global, Shared };
 enum Role : unsigned char { Kernel, Helper, Launcher };
 
@@ -20,6 +20,7 @@ struct Function {
     unsigned name, begin, end, argc;
     Role role;
     Type result;
+    bool dynamic;
     Decl args[MaxArgs];
 };
 struct Error { unsigned at; char why[96]; };
@@ -28,7 +29,7 @@ struct Module {
     unsigned count, kernels;
     Error error;
 };
-struct Slice { unsigned size; Error error; };
+struct Slice { unsigned size, ptxBytes; Error error; };
 struct Cursor {
     TokenStreamSoA ts;
     Error* error;
@@ -84,7 +85,7 @@ struct Cursor {
     __device__ Decl parameter() {
         Decl d{};
         d.readonly = take(TK_CONST);
-        d.type = type();
+        d.type = (match("cudaStream_t") || match("CUstream")) ? Stream : type();
         if (take(TK_CONST)) d.readonly = true;
         if (take(TK_STAR)) {
             d.space = Global;
@@ -112,6 +113,7 @@ struct Cursor {
                 if (f.argc == MaxArgs) { fail("too many parameters"); return; }
                 Decl d = parameter();
                 if (!ok()) return;
+                if (d.type==Stream && (f.role!=Launcher || d.space!=Scalar)) fail("expected host stream handle");
                 if (f.role == Helper && d.space != Scalar) fail("helper parameters must be scalars");
                 for (unsigned i=0;i<f.argc;++i)
                     if (same(f.args[i].name,d.name)) fail("duplicate parameter");
@@ -125,6 +127,9 @@ struct Cursor {
         f.begin = pos;
         f.end = ts.d_match[pos-1];
         if (f.end < pos || f.end >= end) { fail("unmatched function brace"); return; }
+        if (f.role==Kernel)
+            for (unsigned i=f.begin;i<f.end;++i)
+                if (ts.d_kind[i]==TK_EXTERN && word(i+1,"__shared__")) f.dynamic=true;
         pos = f.end + 1;
     }
 };
@@ -153,6 +158,7 @@ struct Emitter : Cursor {
     const Function* fn;
     char* text;
     unsigned used, nextReg, nvars, label, sharedBytes;
+    bool emitHost;
     Variable vars[MaxVars];
 
     __device__ void ch(char c) {
@@ -206,9 +212,23 @@ struct Emitter : Cursor {
         write(suffix(target)); write(suffix(a.type)); ch(' '); reg(r); comma(a.reg); finish();
         return {target,r};
     }
+    // Launch expressions use widened arithmetic. Check each intermediate
+    // before it can feed a product or a division in the generated wrapper.
+    __device__ void temp(unsigned r) { ch('v'); number(r); }
+    __device__ void hostLet(unsigned r) { write("    long long "); temp(r); write(" = "); }
+    __device__ Value hostEnd(unsigned r) {
+        write(";\n    if ("); temp(r); write(" < -2147483648LL || "); temp(r);
+        write(" > 2147483647LL) return CUDA_ERROR_INVALID_VALUE;\n");
+        return {Int,r};
+    }
     __device__ Value literal() {
         unsigned token=pos++, r=fresh();
         uint64_t bits=ts.d_val[token];
+        if (fn->role==Launcher) {
+            if (ts.d_kind[token]!=TK_INT || bits>INT32_MAX || (ts.d_flags[token]&TF_LLONG))
+                fail("expected 32-bit integer launch expression");
+            hostLet(r); number(unsigned(bits)); return hostEnd(r);
+        }
         if (ts.d_kind[token]==TK_FLOAT) {
             if (!(ts.d_flags[token]&TF_FLOAT32)) fail("use float literals with an f suffix");
             unsigned u=__float_as_uint(float(__longlong_as_double((long long)bits)));
@@ -260,9 +280,19 @@ struct Emitter : Cursor {
             require(TK_RPAREN,"expected ')'");
             return a;
         }
+        if (fn->role==Launcher && take(TK_SIZEOF)) {
+            require(TK_LPAREN,"expected sizeof(type)");
+            if (type()==Void) fail("invalid sizeof(void)");
+            require(TK_RPAREN,"expected ')' after type");
+            unsigned r=fresh();
+            hostLet(r); number(4); return hostEnd(r);
+        }
         if (take(TK_MINUS)) {
             Value a=expression(4,depth+1);
             unsigned r=fresh();
+            if (fn->role==Launcher) {
+                hostLet(r); ch('-'); temp(a.reg); return hostEnd(r);
+            }
             write(a.type==Float ? "neg.f32 " : "neg.s32 "); reg(r); comma(a.reg); finish();
             return {a.type,r};
         }
@@ -277,6 +307,12 @@ struct Emitter : Cursor {
         if (take(TK_LPAREN)) return call(id,depth);
         auto* v=lookup(id);
         if (!v) return {};
+        if (fn->role==Launcher) {
+            if (v->decl.space!=Scalar || (v->decl.type!=Int && v->decl.type!=UInt))
+                fail("expected integral launch parameter");
+            unsigned r=fresh();
+            hostLet(r); ch('a'); number(v->reg); return hostEnd(r);
+        }
         if (v->decl.space==Scalar) return {v->decl.type,v->reg};
         unsigned ptr=address(*v,depth), r=fresh();
         write(v->decl.space==Global ? "ld.global.b32 " : "ld.shared.b32 ");
@@ -291,6 +327,17 @@ struct Emitter : Cursor {
         return -1;
     }
     __device__ Value binary(unsigned op, Value a, Value b) {
+        if (fn->role==Launcher) {
+            unsigned r=fresh();
+            if (op==TK_SLASH || op==TK_PERCENT) {
+                write("    if (!"); temp(b.reg); write(") return CUDA_ERROR_INVALID_VALUE;\n");
+            }
+            hostLet(r); temp(a.reg);
+            write(op==TK_PLUS ? "+" : op==TK_MINUS ? "-" : op==TK_STAR ? "*" :
+                  op==TK_SLASH ? "/" : op==TK_PERCENT ? "%" : op==TK_LT ? "<" :
+                  op==TK_LE ? "<=" : op==TK_GT ? ">" : op==TK_GE ? ">=" : op==TK_EQ ? "==" : "!=");
+            temp(b.reg); return hostEnd(r);
+        }
         Type t=a.type==Float || b.type==Float ? Float : a.type==UInt || b.type==UInt ? UInt : Int;
         a=convert(a,t); b=convert(b,t);
         unsigned r=fresh();
@@ -323,14 +370,23 @@ struct Emitter : Cursor {
         return a;
     }
     __device__ void declaration(unsigned depth) {
+        bool dynamic=take(TK_EXTERN);
         bool shared=match("__shared__");
+        if (dynamic && (!shared || fn->role!=Kernel)) {
+            fail("expected extern __shared__ in kernel");
+            return;
+        }
         bool readonly=take(TK_CONST);
         Type t=type();
         if (t==Void) fail("invalid void variable");
         unsigned id=identifier();
         if (!ok()) return;
         unsigned r=fresh();
-        if (shared) {
+        if (dynamic) {
+            require(TK_LBRACK,"expected unsized dynamic shared array");
+            require(TK_RBRACK,"expected unsized dynamic shared array");
+            write("mov.u64 "); reg(r,'d'); write(", $gpucc_dynamic;\n");
+        } else if (shared) {
             require(TK_LBRACK,"shared array needs a constant length");
             if (kind()!=TK_INT) { fail("expected literal shared array size"); return; }
             uint64_t n=ts.d_val[pos++];
@@ -458,34 +514,78 @@ struct Emitter : Cursor {
             require(TK_SEMI,"expected ';' after return");
             write("ret;\n");
         } else if (kind()==TK_CONST || kind()==TK_INT_KW || kind()==TK_FLOAT_KW ||
-                   kind()==TK_UNSIGNED || word(pos,"__shared__")) declaration(depth);
+                   kind()==TK_EXTERN || kind()==TK_UNSIGNED || word(pos,"__shared__")) declaration(depth);
         else assignment(depth);
     }
-    // A PTX module cannot execute host code. Check the launch against its
-    // earlier kernel signature and preserve the launch site in a PTX comment.
+    __device__ void hostSignature(bool kernel) {
+        write("inline CUresult "); write(kernel ? "invoke_" : "launch_"); name(fn->name);
+        write("(CUmodule module");
+        if (kernel) write(", long long grid, long long block, long long bytes, CUstream stream");
+        for (unsigned i=0;i<fn->argc;++i) {
+            const Decl& d=fn->args[i];
+            write(d.space==Global ? ", CUdeviceptr" : d.type==Float ? ", float" :
+                  d.type==Stream ? ", CUstream" : d.type==UInt ? ", unsigned" : ", int");
+            write(" a"); number(i);
+        }
+        write(") {\n");
+    }
+    __device__ void invoke() {
+        hostSignature(true);
+        write("  if (!module || grid<1 || grid>2147483647LL || block<1 || block>1024 || bytes<");
+        number(fn->dynamic ? 4 : 0); write(" || bytes>"); number(49152-sharedBytes);
+        write(") return CUDA_ERROR_INVALID_VALUE;\n"
+              "  CUfunction kernel;\n  CUresult status=cuModuleGetFunction(&kernel,module,\"");
+        name(fn->name); write("\");\n  if (status!=CUDA_SUCCESS) return status;\n");
+        if (fn->argc) {
+            write("  void* args[]={");
+            for (unsigned i=0;i<fn->argc;++i) { if (i) ch(','); write("&a"); number(i); }
+            write("};\n");
+        }
+        write("  return cuLaunchKernel(kernel,unsigned(grid),1,1,unsigned(block),1,1,"
+              "unsigned(bytes),stream,");
+        write(fn->argc ? "args" : "nullptr"); write(",nullptr);\n}\n");
+    }
     __device__ void launch() {
-        unsigned start=pos;
+        unsigned start=pos, before=used;
         unsigned id=identifier();
         if (!ok()) return;
         const auto* kernel=find(id,Kernel);
         if (!kernel) return;
         require(TK_SHL,"expected '<<<'"); require(TK_LT,"expected '<<<'");
+        nextReg=0;
+        write("  {\n");
+        unsigned dims[3]={}, stream=MaxArgs;
         for (unsigned i=0;i<2 && ok();++i) {
             if (i) require(TK_COMMA,"expected grid and block sizes");
-            // Type-check scalar host expressions without retaining device
-            // instructions for them. Raw pointers cannot be launch sizes.
-            unsigned before=used, savedReg=nextReg, first=pos;
-            Value dim=expression(0,0);
-            used=before;
-            nextReg=savedReg;
-            if (dim.type==Float) fail("expected integer launch dimension");
+            unsigned first=pos;
+            dims[i]=expression(0,0).reg;
             if (pos==first+1 && ts.d_kind[first]==TK_INT) {
                 uint64_t n=ts.d_val[first];
                 if (!n || n>(i ? 1024u : 2147483647u)) fail("invalid launch dimension");
             }
         }
+        bool bytes=take(TK_COMMA);
+        if (bytes) {
+            unsigned first=pos;
+            dims[2]=expression(0,0).reg;
+            if (pos==first+1 && ts.d_kind[first]==TK_INT &&
+                (ts.d_val[first]>49152 || (kernel->dynamic && ts.d_val[first]<4)))
+                fail("invalid dynamic shared memory size");
+            if (take(TK_COMMA)) {
+                if (kind()==TK_INT && ts.d_val[pos]==0) ++pos;
+                else if (!match("nullptr")) {
+                    auto* v=lookup(identifier());
+                    if (!v || v->decl.type!=Stream) fail("expected stream handle");
+                    else stream=v->reg;
+                }
+            }
+        } else if (kernel->dynamic) fail("missing dynamic shared memory size");
         require(TK_SHR,"expected '>>>'"); require(TK_GT,"expected '>>>'");
         require(TK_LPAREN,"expected launch arguments");
+        write("    CUresult status=invoke_"); name(id); write("(module,");
+        temp(dims[0]); ch(','); temp(dims[1]); ch(',');
+        if (bytes) temp(dims[2]); else ch('0');
+        if (stream==MaxArgs) write(",nullptr"); else { write(",a"); number(stream); }
         for (unsigned i=0;i<kernel->argc && ok();++i) {
             if (i) require(TK_COMMA,"missing kernel argument");
             auto* v=lookup(identifier());
@@ -493,19 +593,26 @@ struct Emitter : Cursor {
             if (!v || v->decl.space!=d.space || v->decl.type!=d.type ||
                 (d.space==Global && !d.readonly && v->decl.readonly))
                 fail("kernel argument type mismatch");
+            else { write(",a"); number(v->reg); }
         }
         require(TK_RPAREN,"wrong kernel argument count");
         require(TK_SEMI,"expected ';' after launch");
-        write("// host launch (metadata only): ");
-        for (unsigned i=start;i<pos;++i) name(i);
-        ch('\n');
+        write(");\n    if (status!=CUDA_SUCCESS) return status;\n  }\n");
+        if (!emitHost && ok()) {
+            used=before;
+            write("// host launch (metadata only): ");
+            for (unsigned i=start;i<pos;++i) name(i);
+            ch('\n');
+        }
     }
     __device__ void emit() {
         pos=fn->begin; end=fn->end;
         if (fn->role==Launcher) {
-            for (unsigned i=0;i<fn->argc;++i) bind(fn->args[i],0);
+            if (emitHost) hostSignature(false);
+            for (unsigned i=0;i<fn->argc;++i) bind(fn->args[i],i);
             if (pos==end) fail("empty host wrapper");
             while (pos<end && ok()) launch();
+            if (emitHost) write("  return CUDA_SUCCESS;\n}\n");
             return;
         }
         bool kernel=fn->role==Kernel;
@@ -540,7 +647,7 @@ struct Emitter : Cursor {
     }
 };
 
-static __global__ void emit_functions(TokenStreamSoA ts, const Module* module, Slice* slices, char* out) {
+static __global__ void emit_functions(TokenStreamSoA ts, const Module* module, Slice* slices, char* out, bool emitHost) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=module->count) return;
     Emitter e{};
@@ -549,7 +656,10 @@ static __global__ void emit_functions(TokenStreamSoA ts, const Module* module, S
     e.module=module;
     e.fn=&module->functions[i];
     e.text=out+size_t(i)*SliceBytes;
+    e.emitHost=emitHost;
     e.emit();
+    slices[i].ptxBytes=emitHost && e.fn->role==Launcher ? 0 : e.used;
+    if (emitHost && e.fn->role==Kernel && e.ok()) e.invoke();
     slices[i].size=e.used;
 }
 } // namespace gpucc_ptx

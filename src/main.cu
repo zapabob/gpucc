@@ -66,6 +66,7 @@ struct CliOpts {
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
     int ptx_sm = 0;
+    bool emit_host = false;
     bool profile = false;
     bool compile_only = false;
     bool nostdinc = false;
@@ -124,6 +125,7 @@ static void print_usage(FILE* fp) {
         "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
         "\n"
         "Common options:\n"
+        "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
         "  --ptx, -ptx            Emit device PTX for one .cu file (automatic for .cu)\n"
         "  -arch=sm_86|sm_120     Select PTX target (default sm_86)\n"
         "  -o <file>              Output executable (or object file with -c)\n"
@@ -180,7 +182,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a.rfind("--target=", 0) == 0) return false;
         if (!a.empty() && a[0] != '-') std::replace(a.begin(), a.end(), '\\', '/');
 #endif
-        if (a == "--ptx" || a == "-ptx") {
+        if (a == "--ptx" || a == "-ptx" || a == "--emit-host") {
+            if (a == "--emit-host") opt.emit_host = true;
             if (!opt.ptx_sm) opt.ptx_sm = 86;
             continue;
         }
@@ -256,7 +259,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         opt.compile_only = true;
         if (opt.out_file.empty())
-            opt.out_file = std::filesystem::path(opt.inputs.front()).replace_extension(".ptx").string();
+            opt.out_file = std::filesystem::path(opt.inputs.front()).replace_extension(opt.emit_host ? ".launch.hpp" : ".ptx").string();
         std::error_code ec;
         if (std::filesystem::equivalent(opt.inputs.front(), opt.out_file, ec)) {
             fprintf(stderr, "gpucc: PTX output would overwrite the input\n");
@@ -889,7 +892,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         if (opt.ptx_sm) {
-            if (!gpu_emit_ptx(ts, opt.ptx_sm, obj_out, wp)) {
+            if (!gpu_emit_ptx(ts, opt.ptx_sm, opt.emit_host, obj_out, wp)) {
                 ptx_failed = true;
                 break;
             }

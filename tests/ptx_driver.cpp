@@ -1,4 +1,8 @@
 #include <cuda.h>
+#ifdef GPUCC_HEADER
+#include GPUCC_HEADER
+using namespace gpucc_generated;
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -53,7 +57,11 @@ int main(int argc, char** argv) {
     DRIVER(cuDevicePrimaryCtxRetain(&context,device));
     DRIVER(cuCtxSetCurrent(context));
     CUmodule module;
+#ifdef GPUCC_HEADER
+    DRIVER(load(&module));
+#else
     DRIVER(cuModuleLoad(&module,argv[1]));
+#endif
     constexpr int size=256;
     CUdeviceptr x,y,out;
     DRIVER(cuMemAlloc(&x,size*4));
@@ -68,8 +76,14 @@ int main(int argc, char** argv) {
     DRIVER(cuMemcpyHtoD(y,b.data(),size*4));
     DRIVER(cuMemcpyHtoD(out,expected.data(),size*4));
     for (int i=0; i<n; ++i) expected[i]=a[i]*gain+b[i];
+#ifdef GPUCC_HEADER
+    DRIVER(launch_launch(module,x,y,out,gain,n));
+    DRIVER(cuCtxSynchronize());
+    if (launch_launch(module,x,y,out,gain,2147483647)!=CUDA_ERROR_INVALID_VALUE) return 1;
+#else
     void* saxpy[]={&x,&y,&out,&gain,&n};
     run(module,"saxpy",4,1,64,1,saxpy);
+#endif
     verify(out,expected,"saxpy including untouched tail");
 
     for (int i=0; i<n; ++i) expected[i]=a[i]<0 ? -a[i] : a[i]+1.5f;
@@ -84,6 +98,27 @@ int main(int argc, char** argv) {
     void* reverse[]={&x,&out};
     run(module,"reverse_blocks",4,1,64,1,reverse);
     verify(out,reversed,"shared reversal");
+
+#ifdef GPUCC_HEADER
+    CUstream stream;
+    DRIVER(cuStreamCreate(&stream,CU_STREAM_NON_BLOCKING));
+    for (int width : {32,128}) {
+        DRIVER(launch_reverse_async(module,out,x,size,width,stream));
+        DRIVER(cuStreamSynchronize(stream));
+        for (int i=0;i<size;++i) reversed[i]=input[i/width*width+width-1-i%width];
+        verify(out,reversed,"dynamic shared alias");
+    }
+    if (launch_reverse_async(module,out,x,size,0,stream)!=CUDA_ERROR_INVALID_VALUE ||
+        launch_round_trip(module,x,y,0)!=CUDA_ERROR_INVALID_VALUE ||
+        launch_round_trip(module,x,y,49153)!=CUDA_ERROR_INVALID_VALUE ||
+        invoke_reverse_blocks(module,4,64,49152,stream,x,out)!=CUDA_ERROR_INVALID_VALUE) return 1;
+    DRIVER(launch_round_trip(module,x,y,256));
+    DRIVER(cuCtxSynchronize());
+    verify(x,input,"ordered launches");
+    for (int i=0;i<size;++i) reversed[i]=input[i/64*64+63-i%64];
+    verify(y,reversed,"intermediate result");
+    DRIVER(cuStreamDestroy(stream));
+#endif
 
     std::vector<unsigned> xy(size);
     for (int i=0; i<size; ++i) xy[i]=(i/16)*100+i%16+target*10;

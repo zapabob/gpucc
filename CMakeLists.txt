@@ -28,6 +28,27 @@ if(BUILD_TESTING)
     set_tests_properties(ptx_emit_${sm} PROPERTIES FIXTURES_SETUP ptx_${sm})
     set_tests_properties(ptx_assemble_${sm} ptx_execute_${sm} PROPERTIES FIXTURES_REQUIRED ptx_${sm})
     set_tests_properties(ptx_execute_${sm} PROPERTIES SKIP_RETURN_CODE 77)
+
+    set(host ptx_host_${sm})
+    # Localized MSVC /showIncludes can leave Ninja with no header dependencies.
+    # Recompile the harness whenever the fixture regenerates the header.
+    add_custom_command(OUTPUT "${host}.cpp"
+      COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_driver.cpp" "${host}.cpp"
+      DEPENDS tests/ptx_driver.cpp "${CMAKE_CURRENT_BINARY_DIR}/${host}.hpp" VERBATIM)
+    add_executable(${host} EXCLUDE_FROM_ALL "${host}.cpp")
+    target_compile_features(${host} PRIVATE cxx_std_17)
+    target_link_libraries(${host} PRIVATE CUDA::cuda_driver)
+    target_include_directories(${host} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(${host} PRIVATE GPUCC_HEADER="${host}.hpp")
+    add_test(NAME ${host}_emit COMMAND gpucc --emit-host -arch=sm_${sm}
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_kernels.cu" -o "${host}.hpp")
+    add_test(NAME ${host}_build COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+             --config $<CONFIG> --target ${host} -j1)
+    add_test(NAME ${host}_execute COMMAND ${host} embedded ${sm})
+    set_tests_properties(${host}_emit PROPERTIES FIXTURES_SETUP ${host}_header)
+    set_tests_properties(${host}_build PROPERTIES FIXTURES_REQUIRED ${host}_header
+                         FIXTURES_SETUP ${host}_binary RUN_SERIAL TRUE)
+    set_tests_properties(${host}_execute PROPERTIES FIXTURES_REQUIRED ${host}_binary SKIP_RETURN_CODE 77)
   endforeach()
   add_test(NAME ptx_invalid COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_invalid.cmake")
