@@ -1,4 +1,5 @@
 #include "compiler_api.hpp"
+#include "ptx_api.hpp"
 #include "host_vfs.hpp"
 #include <chrono>
 #include <filesystem>
@@ -64,6 +65,7 @@ struct CliOpts {
     std::string builtin_inc = resolve_builtin_inc();
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
+    int ptx_sm = 0;
     bool profile = false;
     bool compile_only = false;
     bool nostdinc = false;
@@ -122,6 +124,8 @@ static void print_usage(FILE* fp) {
         "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
         "\n"
         "Common options:\n"
+        "  --ptx, -ptx            Emit device PTX for one .cu file (automatic for .cu)\n"
+        "  -arch=sm_86|sm_120     Select PTX target (default sm_86)\n"
         "  -o <file>              Output executable (or object file with -c)\n"
 
 #ifdef _WIN32
@@ -176,6 +180,25 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a.rfind("--target=", 0) == 0) return false;
         if (!a.empty() && a[0] != '-') std::replace(a.begin(), a.end(), '\\', '/');
 #endif
+        if (a == "--ptx" || a == "-ptx") {
+            if (!opt.ptx_sm) opt.ptx_sm = 86;
+            continue;
+        }
+        if (a == "-arch" || a == "--gpu-architecture") {
+            if (i+1 == argc) return false;
+            a += "=";
+            a += argv[++i];
+        }
+        if (a.rfind("-arch=", 0) == 0 || a.rfind("--gpu-architecture=", 0) == 0 ||
+            a.rfind("--arch=sm_", 0) == 0) {
+            const auto target = a.substr(a.find('=') + 1);
+            if (target != "sm_86" && target != "sm_120") {
+                fprintf(stderr, "gpucc: unsupported PTX architecture %s\n", target.c_str());
+                return false;
+            }
+            opt.ptx_sm = target == "sm_86" ? 86 : 120;
+            continue;
+        }
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
@@ -221,6 +244,26 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else {
             opt.inputs.push_back(a);
         }
+    }
+    for (const auto& input : opt.inputs)
+        if (has_suffix(input, ".cu") && !opt.ptx_sm) opt.ptx_sm = 86;
+    if (opt.ptx_sm) {
+        if (opt.inputs.size() != 1 || !has_suffix(opt.inputs.front(), ".cu") ||
+            !opt.out_dir.empty() || !opt.emit_archive.empty() || !opt.link_inputs.empty() ||
+            !opt.link_flags.empty() || opt.arch != ARCH_D_IR_PIPELINE) {
+            fprintf(stderr, "gpucc: PTX requires a single .cu file and optional -o file.ptx\n");
+            return false;
+        }
+        opt.compile_only = true;
+        if (opt.out_file.empty())
+            opt.out_file = std::filesystem::path(opt.inputs.front()).replace_extension(".ptx").string();
+        std::error_code ec;
+        if (std::filesystem::equivalent(opt.inputs.front(), opt.out_file, ec)) {
+            fprintf(stderr, "gpucc: PTX output would overwrite the input\n");
+            return false;
+        }
+        opt.defines.push_back("__CUDACC__=1");
+        opt.defines.push_back("__CUDA_ARCH__=" + std::to_string(opt.ptx_sm * 10));
     }
     return !opt.inputs.empty();
 }
@@ -556,7 +599,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     uint32_t total_tus = (uint32_t)all_tu_fids.size();
     uint32_t num_waves = (total_tus + opt.batch_size - 1) / opt.batch_size;
-    const char* arch_name = (opt.arch == ARCH_A_TU_THREAD) ? "A" :
+    const char* arch_name = opt.ptx_sm ? "PTX" : (opt.arch == ARCH_A_TU_THREAD) ? "A" :
                             (opt.arch == ARCH_B_TU_WARP)   ? "B" :
                             (opt.arch == ARCH_C_FUNC_DIRECT) ? "C" : "D";
 
@@ -790,6 +833,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     std::thread writer_thr;
     bool writer_err = false;
+    bool ptx_failed = false;
     double async_wait_ms = 0.0;
 
     TuDesc* d_tus = nullptr;
@@ -844,7 +888,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             }
         }
 
-        switch (opt.arch) {
+        if (opt.ptx_sm) {
+            if (!gpu_emit_ptx(ts, opt.ptx_sm, obj_out, wp)) {
+                ptx_failed = true;
+                break;
+            }
+        } else switch (opt.arch) {
 
 #ifdef _WIN32
             default: fprintf(stderr, "gpucc: unsupported Windows backend\n"); exit(1);
@@ -974,7 +1023,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     auto wall_t1 = std::chrono::high_resolution_clock::now();
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
 
-    if (opt.profile) {
+    if (opt.profile && !ptx_failed) {
         double gpu_total = pch_build_ms + tot.gpu_preprocess_ms + tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms +
                            tot.gpu_struct_idx_ms + tot.gpu_decl_pass_ms + tot.gpu_func_sort_ms +
                            tot.gpu_func_parse_ir_ms + tot.gpu_ir_opt_regalloc_ms +
@@ -985,7 +1034,11 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                tot.total_pp_bytes / 1048576.0, tot.total_code_bytes / 1024.0,
                npchs ? " [Multi-PCH]" : "",
                daemon ? " [Daemon]" : "");
-        if (opt.arch == ARCH_D_IR_PIPELINE) {
+        if (opt.ptx_sm) {
+            printf("  sm_%d | HostVFS+H2D=%.2fms | PP=%.2fms | Lex=%.2fms | Idx=%.2fms | PTX backend wall=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
+                   opt.ptx_sm, tot.host_vfs_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms,
+                   tot.gpu_struct_idx_ms, tot.gpu_func_parse_ir_ms, tot.d2h_ms, tot.host_write_ms);
+        } else if (opt.arch == ARCH_D_IR_PIPELINE) {
             if (npchs > 0) {
                 printf("  HostVFS+H2D=%.2fms | PCH(%u)=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | Object=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
                        tot.host_vfs_ms, npchs, pch_build_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
@@ -1005,7 +1058,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                    tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
                    tot.gpu_func_parse_ir_ms, tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
         }
-        printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
+        if (opt.ptx_sm) printf("  Wall_Total=%.2fms\n", tot.total_wall_ms);
+        else printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
     }
 
     fflush(stdout);
@@ -1014,12 +1068,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (daemon) {
         // Release any non-cached local PCH; keep daemon->cached_pch, vfs_snap, VRAM pools, TokenStreamSoA, pinned buffers hot!
         if (local_pch_ctx.num_pchs > 0) gpu_release_multi_pch(local_pch_ctx);
-        return 0;
+        return ptx_failed ? 1 : 0;
     }
 
     // Fast teardown on cold start (skips ~100-170ms of CUDA context/pool teardown & C++ static destructors!)
     if (!getenv("GPUCC_CLEAN_EXIT")) {
-        _exit(0);
+        _exit(ptx_failed ? 1 : 0);
     }
 
     join_bg_pin();
@@ -1036,7 +1090,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     gpu_arch_d_release_pool();
     gpu_frontend_release_cache();
     HostVfsBuilder::free_gpu(vfs);
-    return 0;
+    return ptx_failed ? 1 : 0;
 }
 
 // ============================================================

@@ -1,0 +1,61 @@
+#include "ptx_api.hpp"
+#include "gpu_ptx_emit.cuh"
+#include <chrono>
+
+namespace gpucc_ptx {
+template<typename T>
+struct Buffer {
+    T* data = nullptr;
+    explicit Buffer(size_t count) {
+        CUDA_CHECK(cudaMalloc(&data,sizeof(T)*count));
+    }
+    ~Buffer() { CUDA_CHECK(cudaFree(data)); }
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+};
+
+static bool diagnose(const Error& error) {
+    if (!error.why[0]) return false;
+    fprintf(stderr,"gpucc: CUDA token %u: %s\n",error.at+1,error.why);
+    return true;
+}
+}
+
+bool gpu_emit_ptx(const TokenStreamSoA& ts, int sm, CompiledObjResult& output, CompileProfile& profile) {
+    using namespace gpucc_ptx;
+    using Clock = std::chrono::steady_clock;
+    auto start=Clock::now();
+    Buffer<Module> module(1);
+    CUDA_CHECK(cudaMemset(module.data,0,sizeof(Module)));
+    index_functions<<<1,1>>>(ts,module.data);
+    CUDA_CHECK(cudaGetLastError());
+    Module host{};
+    CUDA_CHECK(cudaMemcpy(&host,module.data,sizeof(host),cudaMemcpyDeviceToHost));
+    if (diagnose(host.error)) return false;
+    Buffer<Slice> slices(host.count);
+    Buffer<char> text(host.count*SliceBytes);
+    CUDA_CHECK(cudaMemset(slices.data,0,host.count*sizeof(Slice)));
+    emit_functions<<<(host.count+31)/32,32>>>(ts,module.data,slices.data,text.data);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<Slice> info(host.count);
+    CUDA_CHECK(cudaMemcpy(info.data(),slices.data,host.count*sizeof(Slice),cudaMemcpyDeviceToHost));
+    for (const auto& slice : info) if (diagnose(slice.error)) return false;
+    auto transfer=Clock::now();
+    std::string header=".version 8.7\n.target sm_"+std::to_string(sm)+"\n.address_size 64\n\n";
+    auto& bytes=output.elf_buf;
+    bytes.assign(header.begin(),header.end());
+    for (unsigned i=0;i<host.count;++i) {
+        size_t offset=bytes.size();
+        bytes.resize(offset+info[i].size);
+        CUDA_CHECK(cudaMemcpy(bytes.data()+offset,text.data+i*SliceBytes,info[i].size,cudaMemcpyDeviceToHost));
+    }
+    output.total_bytes=uint32_t(bytes.size());
+    output.tu_size={output.total_bytes};
+    output.tu_text_size=output.tu_size;
+    output.tu_off={0};
+    profile.total_funcs=host.kernels;
+    profile.total_code_bytes=output.total_bytes;
+    profile.gpu_func_parse_ir_ms=std::chrono::duration<double,std::milli>(transfer-start).count();
+    profile.d2h_ms=std::chrono::duration<double,std::milli>(Clock::now()-transfer).count();
+    return true;
+}

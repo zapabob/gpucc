@@ -83,6 +83,27 @@ For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](
 
 ---
 
+## CUDA device code to PTX
+
+A single `.cu` input selects the experimental PTX backend. The default output is a sibling `.ptx` targeting SM 86. Select SM 120 explicitly for Blackwell. The compiler GPU and the PTX target can differ.
+
+```powershell
+.\build-win\gpucc.exe --ptx -arch=sm_86 tests\ptx_kernels.cu -o build-win\demo.ptx
+ptxas -arch=sm_86 build-win\demo.ptx -o build-win\demo.cubin
+.\build-win\ptx_driver.exe build-win\demo.ptx 86
+ctest --test-dir build-win -R ptx_ -V
+```
+
+The test driver loads the sample PTX through the CUDA Driver API. It checks all results against CPU calculations and verifies the untouched tail of a partial grid. Execution tests skip hardware targets absent from the visible device list. Assembly tests require a toolkit with both targets.
+
+The GPU indexes definitions and emits PTX 8.7 for each function in parallel. `ptxas` is used for validation. See [the CUDA examples](tests/ptx_kernels.cu) for the supported syntax.
+
+- Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar `__device__` helpers before their callers. Overloads and recursion are unsupported.
+- Values use 32-bit `int`, `unsigned` or `float`. Use an `f` suffix on floating literals. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
+- Expressions support arithmetic and comparisons. Statements include initialized locals, assignment, `if/else`, return and integer `for` loops with `++` or `+=` updates. Built-ins expose all three axes of threadIdx, blockIdx, blockDim and gridDim.
+- A void host wrapper can contain `kernel<<<grid, block>>>(args);` calls. The compiler checks argument names, count, types and scalar launch expressions, then records the launches as PTX comments. It emits no host executable or runtime launch stub. Load the entry points in a CUDA Driver API client.
+- Limits per input are 64 definitions and 16 named parameters per definition. Each function has 64 live names, 512 virtual register indices, 48 KiB static shared memory and 64 KiB PTX text. Diagnostics refer to preprocessed token positions. CUDA runtime headers, general C++, dynamic shared memory and device-side launches are outside this subset.
+
 ## How It Works
 
 ```mermaid
